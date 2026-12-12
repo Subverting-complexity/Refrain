@@ -1,6 +1,6 @@
 # Project Configuration
 
-Settings for the `github-workflow` plugin. All commands and the
+Settings for the `synergy` plugin. All commands and the
 execute skill read this file.
 
 ## Identity
@@ -46,7 +46,7 @@ Map workflow purposes to your repository's actual label names.
 
 ### Type
 
-Type labels control mode filtering. `/github-workflow:execute` (default)
+Type labels control mode filtering. `/synergy:execute` (default)
 picks the highest-priority issue regardless of type; `--mode feature`
 picks stories only; `--mode maintenance` picks from bug/security/debt/arch.
 
@@ -76,7 +76,7 @@ The issue-lifecycle state set. Every issue carries exactly one.
 
 Simple markers applied by workflow commands. These are **not** the
 review state labels — those are defined in `docs/review.config.md`
-and managed by the code-review skill.
+and managed by the pr-review skill.
 
 | Purpose         | Label             | Applied by   |
 | --------------- | ----------------- | ------------ |
@@ -87,7 +87,7 @@ and managed by the code-review skill.
 
 **Required.** Not because every org has native issue types — many do not — but because "this org has none" and "nobody wrote this section" look identical at runtime, and the second one silently produced a whole backlog of unclassified issues. So the section is always present and always says which of the two it is. `wf config-audit` reports a missing one as **CRITICAL**.
 
-`/github-workflow:setup` writes this section from `wf org-capabilities`, which resolves what the owner actually has. Re-run it after enabling issue types or adding a field.
+`/synergy:setup` writes this section from `wf org-capabilities`, which resolves what the owner actually has. Re-run it after enabling issue types or adding a field.
 
 ### Capability
 
@@ -124,7 +124,7 @@ Fields the owner does not define, and what the workflow does instead:
 
 Every purpose key resolves against this org, so nothing is skipped at runtime.
 
-The purpose→value maps — which native type each kind of work becomes, and the Priority, Effort and Origin option names — are Python data in `github-workflow/scripts/wf_core.py`, not prose here. Run `wf org-capabilities` for the live option ids rather than copying them into this file, where they would go stale.
+The purpose→value maps — which native type each kind of work becomes, and the Priority, Effort and Origin option names — are Python data in `synergy/scripts/wf_core.py`, not prose here. Run `wf org-capabilities` for the live option ids rather than copying them into this file, where they would go stale.
 
 ## Workflow Settings
 
@@ -198,13 +198,6 @@ Issues should include these sections at minimum:
 
 ## Bundled Skills
 
-These skills are bundled with the plugin and available as `/github-workflow:*`:
+Available as `/synergy:*`: acceptance-criteria, build, bulk-execute, code-architect, demo, pr-review, ecosystem-setup, execute, feature-discovery, functional-spec, grill, mockup, pr-body, preflight, spec, spec-driven, spec-hardening, support-request, tone, ui-ux, user-facing-communication, user-story, verify-feature, writing-github-issues.
 
-| Skill                              | Used in          |
-| ---------------------------------- | ---------------- |
-| /github-workflow:code-architect    | Planning         |
-| /github-workflow:structured-coding | Implementation   |
-| /github-workflow:code-review       | Review and audit |
-| /github-workflow:grill-me          | Plan validation  |
-| /github-workflow:feature-discovery | Backlog creation |
-| /github-workflow:repo-scaffolding  | Project setup    |
+There are 2 routes to build: `/synergy:execute` takes a GitHub issue to a merged PR, and `/synergy:build` is the manual route, which stops at local commits.
