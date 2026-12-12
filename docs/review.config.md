@@ -21,7 +21,7 @@ State labels are mutually exclusive — exactly one is applied per review.
 | `claude-updating`          | State  | A builder agent is addressing review feedback — prevents concurrent updates |
 | `claude-fixes-applied`     | Action | Claude pushed fix commits to the PR branch (sticky across runs)             |
 
-These labels are managed by the `/github-workflow:code-review` skill
+These labels are managed by the `/synergy:pr-review` skill
 and form the single source of truth for PR review state. Claude labels
 in `ClaudeProject.md` (like `claude:authored`) are separate workflow
 markers that do not participate in this state machine.
@@ -72,13 +72,13 @@ findings.
 | require-ci-before-merge      | `true` |
 | bypass-ci-on-billing-failure | `true` |
 
-- **auto-merge-on-approval** `true` — once the code-review skill approves
+- **auto-merge-on-approval** `true` — once the pr-review skill approves
   a PR and posts its review comment, it squash-merges the PR
   unattended.
 - **require-ci-before-merge** `true` — GitHub cannot enforce required
   status checks on this private repo (Free plan: branch protection with
   required checks returns 403), so the plugin enforces the gate instead.
-  The code-review skill waits for a green CI run and **pauses** an
+  The pr-review skill waits for a green CI run and **pauses** an
   approved PR that has no checks or a red/pending check, rather than
   merging it. The gating CI check is the `Quality Gate` job in
   `.github/workflows/ci.yml`.
@@ -87,7 +87,7 @@ findings.
   billing/payment problem (the check reports "The job was not started
   because recent account payments have failed or your spending limit
   needs to be increased"). When this is the **only** reason CI is not
-  green, the code-review skill treats the billing block as a
+  green, the pr-review skill treats the billing block as a
   non-code failure and allows an approved PR to merge rather than pausing
   it indefinitely. Genuine code failures still gate: a red check caused by
   a real test, lint, type, or format error keeps the PR paused regardless
@@ -96,7 +96,7 @@ findings.
 
 > To switch to GitHub-enforced merge gating (and drop the
 > `require-ci-before-merge` fallback), the repo must go public or move to
-> GitHub Pro/Team/Enterprise, then re-run `/github-workflow:setup harden`
+> GitHub Pro/Team/Enterprise, then re-run `/synergy:setup harden`
 > to apply branch protection with the `Quality Gate` required check.
 
 ## Review Comment Footer
