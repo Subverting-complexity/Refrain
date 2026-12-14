@@ -580,6 +580,19 @@ fastlane lane sets `automatic_release: false`; Play waits only while
 
 ## Troubleshooting
 
+### The EAS build archive is much larger than the tracked project
+
+"Compressing project files and uploading to EAS Build..." archives the whole
+checkout, not just what git tracks. If that step reports hundreds of MB or
+more against a project `git ls-tree -r -l HEAD` sums to a few tens of MB, check
+`.claude/worktrees/` first: each agent worktree under it is a full,
+independent checkout with its own `node_modules`, and EAS's `eas-build-archive`
+step does not always apply `.gitignore` correctly several directories deep
+into an otherwise-untracked tree. `.gitignore` anchors `.claude/worktrees/`
+directly for this reason (see CadenceReader#1745, where the same gap produced
+a 1.4 GB archive from a 23 MB tracked project) — if it stops working, that
+line is the first thing to check.
+
 ### "Entity not authorized: AppEntity[…] action = READ"
 
 ```

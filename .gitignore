@@ -86,3 +86,13 @@ expo-env.d.ts
 .claude/candidates.json
 .claude/wf-config.json
 .claude/*.flag
+
+# Agent worktrees. Each is a full, independent checkout under the project
+# root — its own `npm install` and its own copy of every cache above. None of
+# the patterns above need to know a worktree exists — this one line does.
+# CadenceReader (the sibling project) had these unignored and got a 1.4 GB EAS
+# build archive out of a 23 MB tracked project: EAS's archive step doesn't
+# always apply .gitignore several directories deep into an otherwise-untracked
+# tree, so relying on `node_modules/` already being ignored inside each
+# worktree isn't enough on its own. See CadenceReader#1745.
+.claude/worktrees/
