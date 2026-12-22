@@ -50,6 +50,7 @@ let loopEnabled = true;
 // count-in is configured), the engine pauses at A and hands off so the
 // caller can run a lead-in before resuming. Null = loop continues seamlessly.
 let onLoopRestart: (() => void) | null = null;
+
 // App-level playback volume (0..1). Applied to every loaded track and
 // persisted so it survives reload and track changes.
 let volume = DEFAULT_VOLUME;
@@ -113,6 +114,28 @@ let savedTransport: { positionMs: number; isPlaying: boolean } | null = null;
 // issue its own rewind — racing the restore and stealing the playhead the
 // user had before the drag.
 let restoringTransport = false;
+
+function canRepeatWholeTrack(): boolean {
+  return (
+    Platform.OS !== 'web' &&
+    loopEnabled &&
+    (markerA == null || markerA === 0) &&
+    markerB == null &&
+    !monitorActive &&
+    onLoopRestart == null
+  );
+}
+
+// The native player can repeat its entire source while JavaScript is
+// suspended. Marker ranges, the drag preview and count-ins need our handler.
+function syncNativeRepeat(): void {
+  if (!player || Platform.OS === 'web') return;
+  const target = player;
+  bestEffort(() => {
+    const repeat = canRepeatWholeTrack();
+    if (target.loop !== repeat) target.loop = repeat;
+  });
+}
 
 // --- Lock-screen skip interception (native) ---------------------------------
 // expo-audio 56 wires the lock-screen seek buttons entirely in native code: iOS
@@ -425,6 +448,17 @@ function detectLockScreenSkip(
   if (!status.isLoaded || status.didJustFinish) return null;
   if (previous == null) return null;
 
+  // On an approximately 10-second track, a native wrap can look like the
+  // lock-screen skip interval. Let the player continue from the beginning.
+  if (
+    status.loop &&
+    status.playing &&
+    previous >= secToMs(status.duration) - LOCK_SCREEN_SKIP_TOLERANCE_MS &&
+    positionMs <= LOCK_SCREEN_SKIP_TOLERANCE_MS
+  ) {
+    return null;
+  }
+
   const delta = positionMs - previous;
   const offBy = Math.abs(Math.abs(delta) - NATIVE_LOCK_SCREEN_SKIP_MS);
   if (offBy > LOCK_SCREEN_SKIP_TOLERANCE_MS) return null;
@@ -518,7 +552,9 @@ function onPlaybackStatusUpdate(status: AudioStatus): void {
   // so looping works whether or not markers are placed.
   const monitor = monitorBounds();
   const region =
-    monitor ?? regionBounds() ?? trackLoopBounds(newState.durationMs);
+    status.loop && canRepeatWholeTrack() && !status.didJustFinish
+      ? null
+      : (monitor ?? regionBounds() ?? trackLoopBounds(newState.durationMs));
   // Which outcome the boundary calls for is a question about values, so the
   // choice lives in `audioEngineBounds` where it can be covered as a table.
   // What stays here is the sequencing: the seeks, stops and notifications.
@@ -774,6 +810,7 @@ async function loadTrackImpl(
         notify(currentState);
       }
     }
+    syncNativeRepeat();
   } catch (err) {
     // Release a player that never became the live one, and drop any listener
     // that was attached to it, so a failed load leaves nothing behind.
@@ -936,6 +973,7 @@ function reconcileMarkersToDuration(durationMs: number): void {
   if (!next.changed) return;
   markerA = next.markerA;
   markerB = next.markerB;
+  syncNativeRepeat();
   markerPersistence.schedule();
 }
 
@@ -1036,6 +1074,7 @@ export async function startMonitor(centerMs: number): Promise<void> {
     monitorFollowAt = 0;
   }
   monitorWindow = computeMonitorWindow(centerMs);
+  syncNativeRepeat();
   // Resume the web audio graph on this gesture so the preview isn't left
   // silently suspended by the autoplay policy (mirrors play()).
   if (webGainActive) webAudioGain.resume();
@@ -1050,6 +1089,7 @@ export async function startMonitor(centerMs: number): Promise<void> {
     monitorActive = wasActive;
     monitorWindow = priorWindow;
     if (!wasActive) savedTransport = null;
+    syncNativeRepeat();
     throw err;
   }
   if (player !== target) return;
@@ -1125,6 +1165,7 @@ export async function stopMonitor(): Promise<void> {
     }
   } finally {
     restoringTransport = false;
+    if (player === target) syncNativeRepeat();
   }
 }
 
@@ -1136,6 +1177,7 @@ export async function stopMonitor(): Promise<void> {
  */
 export function setLoopRestartHandler(handler: (() => void) | null): void {
   onLoopRestart = handler;
+  syncNativeRepeat();
 }
 
 async function unloadTrackImpl(): Promise<void> {
@@ -1288,6 +1330,7 @@ export function setMarkerA(positionMs: number): void {
     markerB = null;
   }
   currentState = { ...currentState, markerA, markerB };
+  syncNativeRepeat();
   notify(currentState);
   markerPersistence.schedule();
 }
@@ -1302,6 +1345,7 @@ export function setMarkerB(positionMs: number): boolean {
   if (markerA != null && positionMs <= markerA) return false;
   markerB = positionMs;
   currentState = { ...currentState, markerB };
+  syncNativeRepeat();
   notify(currentState);
   markerPersistence.schedule();
   return true;
@@ -1311,6 +1355,7 @@ export function clearMarkers(): void {
   markerA = null;
   markerB = null;
   currentState = { ...currentState, markerA: null, markerB: null };
+  syncNativeRepeat();
   notify(currentState);
   markerPersistence.schedule();
 }
@@ -1320,6 +1365,7 @@ export function clearMarkers(): void {
 export function clearMarkerB(): void {
   markerB = null;
   currentState = { ...currentState, markerB: null };
+  syncNativeRepeat();
   notify(currentState);
   markerPersistence.schedule();
 }
@@ -1390,6 +1436,7 @@ export async function commitMarkerPlacement(
 export function setLoopEnabled(enabled: boolean): void {
   loopEnabled = enabled;
   currentState = { ...currentState, loopEnabled };
+  syncNativeRepeat();
   notify(currentState);
   markerPersistence.schedule();
 }

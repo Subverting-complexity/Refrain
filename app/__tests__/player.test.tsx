@@ -482,9 +482,9 @@ describe('PlayerScreen header title', () => {
 
 // The count-in config is persisted (#262), so the screen can mount with one
 // already in force rather than only reaching that state through a tap. These
-// pin what the loop-restart registration does on that first render.
+// pin what the loop-restart registration does as the track loads.
 describe('PlayerScreen count-in loop handler', () => {
-  it('registers the loop-restart handler on mount for a persisted everyLoop count-in', () => {
+  it('registers a persisted everyLoop handler after the track loads', () => {
     mockCountdownConfig = {
       enabled: true,
       mode: 'metronome',
@@ -492,15 +492,27 @@ describe('PlayerScreen count-in loop handler', () => {
       repeat: 'everyLoop',
     };
 
-    act(() => {
-      create(<PlayerScreen />);
-    });
+    const duration = mockAudioPlayerState.durationMs;
+    mockAudioPlayerState.durationMs = 0;
+    let tree!: ReactTestRenderer;
+    try {
+      act(() => {
+        tree = create(<PlayerScreen />);
+      });
+      expect(
+        mockAudioPlayerState.setLoopRestartHandler,
+      ).toHaveBeenLastCalledWith(null);
 
-    // A function, not null: the engine pauses at A and hands off to the
-    // count-in on every loop pass.
-    const registered =
-      mockAudioPlayerState.setLoopRestartHandler.mock.calls.at(-1)?.[0];
-    expect(typeof registered).toBe('function');
+      mockAudioPlayerState.durationMs = duration;
+      act(() => {
+        tree.update(<PlayerScreen />);
+      });
+      expect(
+        mockAudioPlayerState.setLoopRestartHandler,
+      ).toHaveBeenLastCalledWith(expect.any(Function));
+    } finally {
+      mockAudioPlayerState.durationMs = duration;
+    }
   });
 
   it('leaves the loop seamless for a persisted count-in set to once', () => {
