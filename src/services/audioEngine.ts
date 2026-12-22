@@ -488,6 +488,18 @@ function detectLockScreenSkip(
     return null;
   }
 
+  // The same applies to a marker range the native player repeats while locked.
+  if (nativeBackgroundOwnsLoop) {
+    const region = regionBounds() ?? trackLoopBounds(currentState.durationMs);
+    if (
+      region &&
+      previous >= region.b - LOCK_SCREEN_SKIP_TOLERANCE_MS &&
+      positionMs <= region.a + LOCK_SCREEN_SKIP_TOLERANCE_MS
+    ) {
+      return null;
+    }
+  }
+
   const delta = positionMs - previous;
   const offBy = Math.abs(Math.abs(delta) - NATIVE_LOCK_SCREEN_SKIP_MS);
   if (offBy > LOCK_SCREEN_SKIP_TOLERANCE_MS) return null;
@@ -541,7 +553,10 @@ function onPlaybackStatusUpdate(status: AudioStatus): void {
     lastReportedPositionMs = null;
     pendingSeek = null;
     supersedeLoopRewind();
-    if (nativeOwnsLoop) {
+    // Only a loop's own count-in moves to the native lead-in. Any other
+    // count-in, or a play still in progress, must finish here or the track
+    // would never start.
+    if (nativeOwnsLoop && backgroundLoop?.isCountInPending()) {
       playRequest += 1;
       cancelPendingLoopCountIn();
       cancelCountIn();
@@ -569,11 +584,6 @@ function onPlaybackStatusUpdate(status: AudioStatus): void {
   restoringForegroundSource = false;
 
   const newState = parseStatus(status);
-  if (nativeOwnsLoop) {
-    currentState = newState;
-    notify(currentState);
-    return;
-  }
 
   // A lock-screen press reaches us only as an unexplained jump (see the
   // NATIVE_LOCK_SCREEN_SKIP_MS notes above). Redirect it to the skip the user
@@ -597,6 +607,13 @@ function onPlaybackStatusUpdate(status: AudioStatus): void {
       notify(currentState);
       return;
     }
+  }
+
+  // The native player handles the loop boundary while it owns the source.
+  if (nativeOwnsLoop) {
+    currentState = newState;
+    notify(currentState);
+    return;
   }
 
   if (status.isLoaded && status.didJustFinish) {

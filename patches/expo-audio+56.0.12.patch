@@ -1,5 +1,5 @@
 diff --git a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioModule.kt b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioModule.kt
-index 992239b..c2701c3 100644
+index 992239b..0c1e259 100644
 --- a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioModule.kt
 +++ b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioModule.kt
 @@ -26,6 +26,8 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -11,24 +11,25 @@ index 992239b..c2701c3 100644
  import androidx.media3.exoplayer.source.MediaSource
  import androidx.media3.exoplayer.source.ProgressiveMediaSource
  import expo.modules.interfaces.permissions.Permissions
-@@ -292,6 +294,8 @@ class AudioModule : Module() {
+@@ -292,6 +294,9 @@ class AudioModule : Module() {
              playable.pause()
            }
          }
 +      } else {
-+        runOnMain { players.values.forEach { it.setRefrainBackgrounded(true) } }
++        // Already on the main thread, where runOnMain would wait for itself.
++        players.values.forEach { it.setRefrainBackgrounded(true) }
        }
        if (!allowsBackgroundRecording) {
          recorders.values.forEach { recorder ->
-@@ -303,6 +307,7 @@ class AudioModule : Module() {
+@@ -303,6 +308,7 @@ class AudioModule : Module() {
      }
  
      OnActivityEntersForeground {
-+      runOnMain { players.values.forEach { it.setRefrainBackgrounded(false) } }
++      players.values.forEach { it.setRefrainBackgrounded(false) }
        if (!shouldPlayInBackground) {
          if (!shouldPlayInSilentMode()) {
            return@OnActivityEntersForeground
-@@ -394,15 +399,11 @@ class AudioModule : Module() {
+@@ -394,15 +400,11 @@ class AudioModule : Module() {
  
        Property("loop") { player ->
          runOnMain {
@@ -46,7 +47,7 @@ index 992239b..c2701c3 100644
          }
        }
  
-@@ -535,6 +536,14 @@ class AudioModule : Module() {
+@@ -535,6 +537,14 @@ class AudioModule : Module() {
          player.seekTo(seekTime)
        }.runOnQueue(Queues.MAIN)
  
@@ -61,7 +62,7 @@ index 992239b..c2701c3 100644
        Function("setPlaybackRate") { player: AudioPlayer, rate: Float ->
          appContext.mainQueue.launch {
            player.setPlaybackRate(rate)
-@@ -858,6 +867,29 @@ class AudioModule : Module() {
+@@ -858,6 +868,29 @@ class AudioModule : Module() {
      }
    }
  
@@ -92,7 +93,7 @@ index 992239b..c2701c3 100644
      val uri = uriString.toUri()
      val mediaItem = when {
 diff --git a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioPlayer.kt b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioPlayer.kt
-index c76a9fd..52161d7 100644
+index c76a9fd..87289e5 100644
 --- a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioPlayer.kt
 +++ b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioPlayer.kt
 @@ -78,6 +78,19 @@ class AudioPlayer(
@@ -172,18 +173,20 @@ index c76a9fd..52161d7 100644
    fun setActiveForLockScreen(active: Boolean, metadata: Metadata? = null, options: AudioLockScreenOptions? = null) {
      if (active) {
        this.metadata = metadata
-@@ -156,6 +213,10 @@ class AudioPlayer(
+@@ -156,6 +213,12 @@ class AudioPlayer(
    }
  
    override fun onPlayerError(error: PlaybackException) {
 +    if (refrainActive != null) {
++      // The track itself still plays, so return to it without reporting an error.
 +      refrainPrepared = null
 +      updateRefrainSource()
++      return
 +    }
      sendStatusUpdate(
        mapOf(
          "error" to error.message
-@@ -200,14 +261,15 @@ class AudioPlayer(
+@@ -200,14 +263,15 @@ class AudioPlayer(
  
      return mapOf(
        "id" to id,

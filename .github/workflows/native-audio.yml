@@ -5,8 +5,10 @@ on:
     paths:
       - '.github/workflows/native-audio.yml'
       - 'patches/expo-audio+*.patch'
-      - 'package.json'
+      # Not package.json: every version bump edits it, and macOS minutes cost
+      # ten times as much as Linux minutes.
       - 'package-lock.json'
+  workflow_dispatch:
 
 jobs:
   android:

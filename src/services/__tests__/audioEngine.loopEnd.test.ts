@@ -234,6 +234,75 @@ describe('audioEngine: looping around the end of the track', () => {
     expect(fake.position).toBe(30);
   });
 
+  it('applies the configured skip, not a loop wrap, while native playback owns the loop', async () => {
+    mockHasNativeBackgroundLoop = true;
+    const engine = require('../audioEngine');
+    await engine.loadTrack('file:///test.mp3');
+    tick();
+    engine.setMarkerA(30_000);
+    engine.setMarkerB(40_000);
+    const locked = (currentTime: number) =>
+      tick({ playing: true, currentTime, refrainBackgroundLoop: true });
+
+    // A 10-second range wraps by the same distance as a lock-screen skip.
+    locked(39.9);
+    locked(30);
+    expect(mockSeekTo).not.toHaveBeenCalled();
+
+    engine.setMarkerB(55_000);
+    locked(32);
+    locked(42);
+    expect(mockSeekTo).toHaveBeenCalledTimes(1);
+    expect(mockSeekTo).toHaveBeenCalledWith(37);
+  });
+
+  it('starts the track when the screen locks during a first count-in', async () => {
+    mockHasNativeBackgroundLoop = true;
+    const engine = require('../audioEngine');
+    const countdown = require('../countdownEngine');
+    await engine.loadTrack('file:///test.mp3');
+    tick();
+    engine.setMarkerA(30_000);
+    engine.setMarkerB(45_000);
+    jest.useFakeTimers();
+    try {
+      await countdown.start(
+        {
+          enabled: true,
+          repeat: 'once',
+          mode: 'silent',
+          duration: { type: 'seconds', seconds: 3 },
+        },
+        () => void engine.play(),
+      );
+      tick({ playing: false, currentTime: 30, refrainBackgroundLoop: true });
+      expect(countdown.getState().phase).toBe('counting');
+      await jest.advanceTimersByTimeAsync(3000);
+      expect(mockPlay).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('hands a loop count-in to native playback when the screen locks', async () => {
+    mockHasNativeBackgroundLoop = true;
+    const engine = require('../audioEngine');
+    const countdown = require('../countdownEngine');
+    const cancel = jest.spyOn(countdown, 'cancel');
+    await engine.loadTrack('file:///test.mp3');
+    tick();
+    engine.setMarkerA(30_000);
+    engine.setMarkerB(45_000);
+    engine.setLoopRestartHandler(jest.fn());
+    tick({ playing: true, currentTime: 45 });
+    expect(mockSetRefrainCountInPending).toHaveBeenLastCalledWith(true);
+    await settleSeeks();
+
+    tick({ playing: true, currentTime: 30, refrainBackgroundLoop: true });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(mockSetRefrainCountInPending).toHaveBeenLastCalledWith(false);
+  });
+
   it('keeps playing when the whole-track loop wraps at the end', async () => {
     const engine = require('../audioEngine');
     await engine.loadTrack('file:///test.mp3');

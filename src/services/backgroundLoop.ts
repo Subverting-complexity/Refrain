@@ -97,6 +97,7 @@ export function createBackgroundLoop(player: AudioPlayer, uri: string) {
         void native.setRefrainCountInPending?.(pending).catch(reportError);
       }
     },
+    isCountInPending: () => countInPending,
     dispose() {
       disposed = true;
       generation += 1;
