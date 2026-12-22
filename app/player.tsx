@@ -271,13 +271,16 @@ export default function PlayerScreen() {
   }, []);
 
   const { peaks, isLoading: isWaveformLoading } = useWaveformData(uri);
+  const handleCountInClickError = useCallback(() => {
+    showError('The count-in sound could not play');
+  }, [showError]);
   const {
     countdownState,
     countdownConfig,
     setCountdownConfig,
     playWithCountdown,
     cancelCountdown,
-  } = useCountdown({ onPlay: play });
+  } = useCountdown({ onPlay: play, onClickError: handleCountInClickError });
 
   const playbackReady = durationMs > 0;
 
