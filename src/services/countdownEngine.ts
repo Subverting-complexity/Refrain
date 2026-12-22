@@ -1,6 +1,9 @@
 import { AudioPlayer, createAudioPlayer } from 'expo-audio';
 
-import { CountdownConfig, CountdownDuration, CountdownState } from '../types';
+import { CountdownConfig, CountdownState } from '../types';
+import { computeTotalBeats } from './countdownTiming';
+
+export { computeTotalBeats } from './countdownTiming';
 
 export type CountdownListener = (state: CountdownState) => void;
 
@@ -12,7 +15,6 @@ const IDLE_STATE: CountdownState = {
   displayValue: 0,
 };
 
-const BEATS_PER_BAR = 4;
 // The count-in ticks once per second so the audible click lines up exactly with
 // the on-screen number (3 → 2 → 1). One tick = one second = one click.
 const TICK_MS = 1000;
@@ -44,16 +46,6 @@ function notify(state: CountdownState): void {
   for (const cb of listeners) {
     cb(state);
   }
-}
-
-// Total ticks (= seconds = clicks) for a count-in. Seconds-type durations map
-// straight to seconds; bar-type durations expand to a beat per bar-quarter,
-// each still a one-second tick.
-export function computeTotalBeats(duration: CountdownDuration): number {
-  if (duration.type === 'bars') {
-    return duration.bars * BEATS_PER_BAR;
-  }
-  return Math.max(1, Math.round(duration.seconds));
 }
 
 function loadClick(): AudioPlayer | null {

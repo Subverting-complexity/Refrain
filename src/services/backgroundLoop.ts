@@ -1,9 +1,8 @@
-import { Asset } from 'expo-asset';
 import type { AudioPlayer } from 'expo-audio';
 
 import type { CountdownConfig } from '../types';
 import type { LoopBounds } from './audioEngineBounds';
-import { computeTotalBeats } from './countdownEngine';
+import { computeTotalBeats } from './countdownTiming';
 
 interface BackgroundLoopRequest {
   uri: string;
@@ -61,6 +60,9 @@ export function createBackgroundLoop(player: AudioPlayer, uri: string) {
         }
         let beatUri = null;
         if (beats > 0) {
+          // Only a native program with a lead-in needs the asset module.
+          const { Asset } =
+            require('expo-asset') as typeof import('expo-asset');
           const asset = Asset.fromModule(
             countIn?.mode === 'metronome'
               ? require('../../assets/loop-click.wav')
