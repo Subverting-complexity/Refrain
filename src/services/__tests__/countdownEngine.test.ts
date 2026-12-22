@@ -1,3 +1,5 @@
+import type { AudioStatus } from 'expo-audio';
+
 import { CountdownConfig, CountdownState } from '../../types';
 
 import * as countdownEngine from '../countdownEngine';
@@ -5,7 +7,20 @@ import * as countdownEngine from '../countdownEngine';
 const mockPlay = jest.fn();
 const mockSeekTo = jest.fn().mockResolvedValue(undefined);
 const mockRemove = jest.fn();
+const mockRemoveListener = jest.fn();
+let mockLoaded = true;
+let mockStatusListener: ((status: Partial<AudioStatus>) => void) | undefined;
 const mockCreateAudioPlayer = jest.fn().mockImplementation(() => ({
+  get isLoaded() {
+    return mockLoaded;
+  },
+  addListener: (
+    _name: string,
+    listener: (status: Partial<AudioStatus>) => void,
+  ) => {
+    mockStatusListener = listener;
+    return { remove: mockRemoveListener };
+  },
   play: mockPlay,
   seekTo: mockSeekTo,
   remove: mockRemove,
@@ -39,15 +54,13 @@ function metronomeConfig(
   };
 }
 
-// Let the awaited click playback (seekTo → play) settle between ticks.
+// Let the click playback (seekTo → play) settle between ticks.
 async function flushMicrotasks(): Promise<void> {
   await Promise.resolve();
   await Promise.resolve();
 }
 
-// Metronome ticks await the click before scheduling the next one, so a bare
-// `advanceTimersByTime` would fire one tick and stop. Step a second at a time,
-// flushing the awaited click in between.
+// Step a second at a time so each test lets the seek finish within its beat.
 async function advanceTicks(count: number): Promise<void> {
   for (let i = 0; i < count; i++) {
     jest.advanceTimersByTime(1000);
@@ -60,9 +73,12 @@ describe('countdownEngine', () => {
     jest.useFakeTimers();
     await countdownEngine.unload();
     mockPlay.mockClear();
-    mockSeekTo.mockClear();
+    mockSeekTo.mockReset().mockResolvedValue(undefined);
     mockRemove.mockClear();
+    mockRemoveListener.mockClear();
     mockCreateAudioPlayer.mockClear();
+    mockLoaded = true;
+    mockStatusListener = undefined;
   });
 
   afterEach(async () => {
@@ -208,6 +224,62 @@ describe('countdownEngine', () => {
   });
 
   describe('start (metronome mode)', () => {
+    it('waits for a cold click player before playing the downbeat', async () => {
+      mockLoaded = false;
+      const pending = countdownEngine.start(metronomeConfig(), jest.fn());
+      expect(mockSeekTo).not.toHaveBeenCalled();
+      expect(countdownEngine.getState().phase).toBe('idle');
+
+      mockLoaded = true;
+      mockStatusListener?.({ isLoaded: true });
+      await pending;
+
+      expect(mockRemoveListener).toHaveBeenCalledTimes(1);
+      expect(mockPlay).toHaveBeenCalledTimes(1);
+      expect(countdownEngine.getState().displayValue).toBe(4);
+    });
+
+    it('reports a load timeout and reloads the click on the next run', async () => {
+      mockLoaded = false;
+      const onFinished = jest.fn();
+      const pending = countdownEngine.start(metronomeConfig(), onFinished);
+      jest.advanceTimersByTime(1000);
+      await pending;
+      await advanceTicks(4);
+
+      expect(onFinished).toHaveBeenCalledWith(true);
+      expect(mockPlay).not.toHaveBeenCalled();
+      expect(mockRemove).toHaveBeenCalledTimes(1);
+
+      mockLoaded = true;
+      await countdownEngine.start(metronomeConfig(), onFinished);
+      await advanceTicks(4);
+      expect(mockCreateAudioPlayer).toHaveBeenCalledTimes(2);
+      expect(mockPlay).toHaveBeenCalledTimes(4);
+      expect(onFinished).toHaveBeenLastCalledWith(false);
+    });
+
+    it('reports a failed click and still plays the subsequent beats', async () => {
+      mockSeekTo.mockRejectedValueOnce(new Error('Seek failed'));
+      const onFinished = jest.fn();
+      await countdownEngine.start(metronomeConfig(), onFinished);
+      await advanceTicks(4);
+
+      expect(mockPlay).toHaveBeenCalledTimes(3);
+      expect(onFinished).toHaveBeenCalledWith(true);
+    });
+
+    it('finishes on time when a click seek never resolves', async () => {
+      mockSeekTo.mockImplementationOnce(() => new Promise(() => {}));
+      const onFinished = jest.fn();
+      await countdownEngine.start(metronomeConfig(), onFinished);
+      await advanceTicks(4);
+
+      expect(mockSeekTo).toHaveBeenCalledTimes(1);
+      expect(onFinished).toHaveBeenCalledWith(true);
+      expect(mockRemove).toHaveBeenCalledTimes(1);
+    });
+
     it('preloads the click and plays a downbeat at the start', async () => {
       await countdownEngine.start(metronomeConfig(), jest.fn());
 
@@ -255,6 +327,7 @@ describe('countdownEngine', () => {
     // cancel, reinstate the counting state and run to completion — the user
     // cancelled the count-in and the track started playing anyway.
     it('does not resume a start that was cancelled mid-load', async () => {
+      mockLoaded = false;
       const onFinished = jest.fn();
       const pending = countdownEngine.start(metronomeConfig(), onFinished);
       countdownEngine.cancel();
@@ -266,6 +339,21 @@ describe('countdownEngine', () => {
 
       expect(onFinished).not.toHaveBeenCalled();
       expect(countdownEngine.getState().phase).toBe('idle');
+    });
+
+    it('does not play a click whose seek resolves after cancel', async () => {
+      let finishSeek!: () => void;
+      mockSeekTo.mockReturnValueOnce(
+        new Promise<void>((resolve) => {
+          finishSeek = resolve;
+        }),
+      );
+      await countdownEngine.start(metronomeConfig(), jest.fn());
+      countdownEngine.cancel();
+      finishSeek();
+      await flushMicrotasks();
+
+      expect(mockPlay).not.toHaveBeenCalled();
     });
   });
 

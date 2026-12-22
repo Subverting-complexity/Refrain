@@ -28,9 +28,10 @@ const IDLE_STATE: CountdownState = {
 
 interface UseCountdownOptions {
   onPlay: () => void | Promise<void>;
+  onClickError?: () => void;
 }
 
-export function useCountdown({ onPlay }: UseCountdownOptions) {
+export function useCountdown({ onPlay, onClickError }: UseCountdownOptions) {
   const countdownState = useEngineSubscription(
     countdownEngine.subscribe,
     IDLE_STATE,
@@ -52,6 +53,7 @@ export function useCountdown({ onPlay }: UseCountdownOptions) {
   // current values without being rebuilt.
   const configRef = useLatestRef(config);
   const onPlayRef = useLatestRef(onPlay);
+  const onClickErrorRef = useLatestRef(onClickError);
 
   // Warm up the click asset as soon as the metronome is armed so the first beat
   // of the count-in plays without the initial decode delay.
@@ -74,11 +76,12 @@ export function useCountdown({ onPlay }: UseCountdownOptions) {
       return;
     }
 
-    await countdownEngine.start(cfg, () => {
+    await countdownEngine.start(cfg, (missedClick) => {
+      if (missedClick) onClickErrorRef.current?.();
       void onPlayRef.current();
     });
     // Ref identities never change, so this callback stays stable.
-  }, [configRef, onPlayRef]);
+  }, [configRef, onClickErrorRef, onPlayRef]);
 
   const cancelCountdown = useCallback(() => {
     countdownEngine.cancel();

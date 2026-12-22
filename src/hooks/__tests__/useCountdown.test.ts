@@ -5,10 +5,13 @@ import { useCountdown } from '../useCountdown';
 import { DEFAULT_COUNTDOWN_CONFIG } from '../../services/countdownStore';
 import { CountdownConfig } from '../../types';
 
+const mockClickSeek = jest.fn().mockResolvedValue(undefined);
+
 jest.mock('expo-audio', () => ({
   createAudioPlayer: jest.fn().mockImplementation(() => ({
+    isLoaded: true,
     play: jest.fn(),
-    seekTo: jest.fn().mockResolvedValue(undefined),
+    seekTo: mockClickSeek,
     remove: jest.fn(),
   })),
 }));
@@ -51,10 +54,14 @@ const STORED_CONFIG: CountdownConfig = {
 };
 
 const mockPlay = jest.fn().mockResolvedValue(undefined);
+const mockOnClickError = jest.fn();
 let lastResult: ReturnType<typeof useCountdown>;
 
 function TestComponent() {
-  lastResult = useCountdown({ onPlay: mockPlay });
+  lastResult = useCountdown({
+    onPlay: mockPlay,
+    onClickError: mockOnClickError,
+  });
   return null;
 }
 
@@ -155,6 +162,25 @@ describe('useCountdown', () => {
     });
 
     expect(mockPlay).toHaveBeenCalled();
+    expect(mockOnClickError).not.toHaveBeenCalled();
+  });
+
+  it('reports an inaudible count-in and still starts the track', async () => {
+    mockStored = {
+      ...STORED_CONFIG,
+      duration: { type: 'seconds', seconds: 1 },
+    };
+    mockClickSeek.mockRejectedValueOnce(new Error('click unavailable'));
+    const tree = await renderTestHook();
+
+    await act(async () => {
+      await lastResult.playWithCountdown();
+      jest.advanceTimersByTime(1000);
+    });
+
+    expect(mockOnClickError).toHaveBeenCalledTimes(1);
+    expect(mockPlay).toHaveBeenCalledTimes(1);
+    act(() => tree.unmount());
   });
 
   it('cancels countdown', async () => {
