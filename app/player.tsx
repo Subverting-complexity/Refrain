@@ -279,11 +279,18 @@ export default function PlayerScreen() {
     cancelCountdown,
   } = useCountdown({ onPlay: play });
 
+  const playbackReady = durationMs > 0;
+
   // When the count-in is set to fire on every loop, register a handler the
   // engine calls each time the loop rewinds to A: it pauses at A, runs the
-  // count-in, then resumes. Otherwise leave the loop seamless.
+  // count-in, then resumes. Wait for the track to load because the engine
+  // clears the previous track's handler during the load.
   useEffect(() => {
-    if (countdownConfig.enabled && countdownConfig.repeat === 'everyLoop') {
+    if (
+      playbackReady &&
+      countdownConfig.enabled &&
+      countdownConfig.repeat === 'everyLoop'
+    ) {
       setLoopRestartHandler(() => {
         void playWithCountdown();
       });
@@ -292,6 +299,7 @@ export default function PlayerScreen() {
     }
     return () => setLoopRestartHandler(null);
   }, [
+    playbackReady,
     countdownConfig.enabled,
     countdownConfig.repeat,
     setLoopRestartHandler,

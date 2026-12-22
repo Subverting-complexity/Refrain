@@ -24,6 +24,7 @@ const DURATION_SEC = 60;
 const fake = {
   position: 0,
   playing: false,
+  loop: false,
   // While set, seeks park instead of completing, so a test can decide what
   // else happens inside the window a seek is in flight.
   holdSeeks: false,
@@ -83,6 +84,12 @@ jest.mock('expo-audio', () => ({
       },
       setActiveForLockScreen: jest.fn(),
       clearLockScreenControls: jest.fn(),
+      get loop() {
+        return fake.loop;
+      },
+      set loop(value: boolean) {
+        fake.loop = value;
+      },
     };
     Object.defineProperty(player, 'volume', {
       get: () => 1,
@@ -145,8 +152,46 @@ describe('audioEngine: looping around the end of the track', () => {
     statusCallback = null;
     fake.position = 0;
     fake.playing = false;
+    fake.loop = false;
     fake.holdSeeks = false;
     fake.parked = [];
+  });
+
+  it('leaves a whole-track native wrap to the player, including a 10s wrap', async () => {
+    const engine = require('../audioEngine');
+    await engine.loadTrack('file:///test.mp3');
+    expect(fake.loop).toBe(true);
+    await engine.play();
+
+    tick({ currentTime: 10, duration: 10, loop: fake.loop });
+    tick({ currentTime: 0.1, duration: 10, loop: fake.loop });
+
+    expect(engine.getState()).toMatchObject({
+      status: 'playing',
+      positionMs: 100,
+    });
+    expect(mockSeekTo).not.toHaveBeenCalled();
+    expect(mockPlay).toHaveBeenCalledTimes(1);
+  });
+
+  it('yields native repeat to marker ranges, count-ins and previews', async () => {
+    const engine = require('../audioEngine');
+    await engine.loadTrack('file:///test.mp3');
+    tick();
+    engine.setMarkerA(1000);
+    expect(fake.loop).toBe(false);
+    engine.clearMarkers();
+    expect(fake.loop).toBe(true);
+    engine.setLoopRestartHandler(jest.fn());
+    expect(fake.loop).toBe(false);
+    engine.setLoopRestartHandler(null);
+    expect(fake.loop).toBe(true);
+    await engine.startMonitor(3000);
+    expect(fake.loop).toBe(false);
+    await engine.stopMonitor();
+    expect(fake.loop).toBe(true);
+    engine.setLoopEnabled(false);
+    expect(fake.loop).toBe(false);
   });
 
   it('keeps playing when the whole-track loop wraps at the end', async () => {
