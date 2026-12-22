@@ -1,0 +1,49 @@
+name: Native audio
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/native-audio.yml'
+      - 'patches/expo-audio+*.patch'
+      - 'package.json'
+      - 'package-lock.json'
+
+jobs:
+  android:
+    name: Android audio compilation
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - run: npm ci
+      - run: npx expo prebuild --platform android --no-install
+      - run: ./gradlew :expo-audio:compileDebugKotlin --console=plain
+        working-directory: android
+
+  ios:
+    name: iOS simulator build
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx expo prebuild --platform ios --no-install
+      - run: pod install
+        working-directory: ios
+      - run: >-
+          xcodebuild -workspace ios/Refrain.xcworkspace -scheme Refrain
+          -configuration Debug -sdk iphonesimulator
+          -destination 'generic/platform=iOS Simulator'
+          CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO -quiet build

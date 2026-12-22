@@ -5,10 +5,18 @@
   "engines": {
     "node": ">=22.13"
   },
+  "expo": {
+    "autolinking": {
+      "buildFromSource": [
+        "expo-audio"
+      ]
+    }
+  },
   "dependencies": {
     "@expo/vector-icons": "^15.0.2",
     "expo": "~56.0.12",
-    "expo-audio": "~56.0.12",
+    "expo-asset": "~56.0.17",
+    "expo-audio": "56.0.12",
     "expo-constants": "~56.0.16",
     "expo-crypto": "~56.0.4",
     "expo-file-system": "~56.0.7",
@@ -37,11 +45,13 @@
     "eslint-config-expo": "~56.0.4",
     "fake-indexeddb": "^6.2.5",
     "jest-expo": "~56.0.5",
+    "patch-package": "8.0.1",
     "prettier": "^3.5.0",
     "react-test-renderer": "19.2.3",
     "typescript": "~6.0.3"
   },
   "scripts": {
+    "postinstall": "patch-package --error-on-fail",
     "start": "expo start",
     "android": "expo run:android",
     "ios": "expo run:ios",

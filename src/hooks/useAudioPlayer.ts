@@ -2,7 +2,7 @@ import { useCallback, useEffect } from 'react';
 import { SharedValue } from 'react-native-reanimated';
 
 import * as audioEngine from '../services/audioEngine';
-import { PlaybackState, PlaybackStatus } from '../types';
+import { CountdownConfig, PlaybackState, PlaybackStatus } from '../types';
 import { useEngineSelector } from './useEngineSelector';
 import { usePlayheadValue } from './usePlayheadValue';
 
@@ -81,7 +81,11 @@ export interface UseAudioPlayer extends TransportState {
   clearMarkerB: () => void;
   commitMarkerPlacement: (placed: audioEngine.MarkerCommit) => Promise<void>;
   setLoopEnabled: (enabled: boolean) => void;
-  setLoopRestartHandler: (handler: (() => void) | null) => void;
+  setLoopRestartHandler: (
+    handler: (() => void) | null,
+    config?: CountdownConfig,
+  ) => void;
+  cancelPendingLoopCountIn: () => void;
   setVolume: (v: number) => void;
   startMonitor: (centerMs: number) => Promise<void>;
   updateMonitor: (centerMs: number) => void;
@@ -154,8 +158,8 @@ export function useAudioPlayer(
     [],
   );
   const setLoopRestartHandler = useCallback(
-    (handler: (() => void) | null) =>
-      audioEngine.setLoopRestartHandler(handler),
+    (handler: (() => void) | null, config?: CountdownConfig) =>
+      audioEngine.setLoopRestartHandler(handler, config),
     [],
   );
   const setVolume = useCallback((v: number) => audioEngine.setVolume(v), []);
@@ -184,6 +188,7 @@ export function useAudioPlayer(
     commitMarkerPlacement,
     setLoopEnabled,
     setLoopRestartHandler,
+    cancelPendingLoopCountIn: audioEngine.cancelPendingLoopCountIn,
     setVolume,
     startMonitor,
     updateMonitor,

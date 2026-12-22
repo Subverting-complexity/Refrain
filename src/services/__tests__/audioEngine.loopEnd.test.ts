@@ -18,6 +18,9 @@
 // else about looping lives in audioEngine.test.ts.
 
 let statusCallback: ((status: unknown) => void) | null = null;
+const mockSetRefrainBackgroundLoop = jest.fn().mockResolvedValue(undefined);
+const mockSetRefrainCountInPending = jest.fn().mockResolvedValue(undefined);
+let mockHasNativeBackgroundLoop = false;
 
 const DURATION_SEC = 60;
 
@@ -96,6 +99,10 @@ jest.mock('expo-audio', () => ({
       set: () => undefined,
       configurable: true,
     });
+    if (mockHasNativeBackgroundLoop) {
+      player.setRefrainBackgroundLoop = mockSetRefrainBackgroundLoop;
+      player.setRefrainCountInPending = mockSetRefrainCountInPending;
+    }
     return player;
   },
   setAudioModeAsync: jest.fn().mockResolvedValue(undefined),
@@ -150,6 +157,7 @@ describe('audioEngine: looping around the end of the track', () => {
     jest.resetModules();
     jest.clearAllMocks();
     statusCallback = null;
+    mockHasNativeBackgroundLoop = false;
     fake.position = 0;
     fake.playing = false;
     fake.loop = false;
@@ -192,6 +200,34 @@ describe('audioEngine: looping around the end of the track', () => {
     expect(fake.loop).toBe(true);
     engine.setLoopEnabled(false);
     expect(fake.loop).toBe(false);
+  });
+
+  it('prepares the marker range and leaves rewinds to native playback while locked', async () => {
+    mockHasNativeBackgroundLoop = true;
+    const engine = require('../audioEngine');
+    await engine.loadTrack('file:///test.mp3');
+    tick();
+    engine.setMarkerA(30_000);
+    engine.setMarkerB(45_000);
+    await engine.play();
+    expect(mockSetRefrainBackgroundLoop).toHaveBeenLastCalledWith({
+      uri: 'file:///test.mp3',
+      startMs: 30_000,
+      endMs: 45_000,
+      durationMs: 60_000,
+      beatUri: null,
+      beats: 0,
+    });
+    mockSeekTo.mockClear();
+
+    tick({ playing: true, currentTime: 45, refrainBackgroundLoop: true });
+    tick({ playing: true, currentTime: 30, refrainBackgroundLoop: true });
+    expect(mockSeekTo).not.toHaveBeenCalled();
+
+    tick({ playing: true, currentTime: 45 });
+    await settleSeeks();
+    expect(mockSeekTo).toHaveBeenCalledTimes(1);
+    expect(fake.position).toBe(30);
   });
 
   it('keeps playing when the whole-track loop wraps at the end', async () => {
