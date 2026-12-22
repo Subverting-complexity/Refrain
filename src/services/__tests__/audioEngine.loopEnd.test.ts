@@ -354,4 +354,81 @@ describe('audioEngine: looping around the end of the track', () => {
     expect(fake.position).toBe(30);
     expect(fake.playing).toBe(true);
   });
+
+  it('seeks once for duplicate updates at B and resumes if the track ends during the seek', async () => {
+    const engine = require('../audioEngine');
+    await engine.loadTrack('file:///test.mp3');
+    tick();
+    engine.setMarkerA(30_000);
+    engine.setMarkerB(59_900);
+    await engine.play();
+    mockSeekTo.mockClear();
+    mockPlay.mockClear();
+
+    fake.holdSeeks = true;
+    fake.position = 59.95;
+    tick();
+    tick({ currentTime: 59.98 });
+    reachEnd();
+
+    expect(mockSeekTo).toHaveBeenCalledTimes(1);
+    expect(mockSeekTo).toHaveBeenCalledWith(30, 0, 0);
+    expect(mockPlay).not.toHaveBeenCalled();
+
+    releaseParkedSeeks();
+    await settleSeeks();
+    expect(fake.position).toBe(30);
+    expect(fake.playing).toBe(true);
+    expect(mockPlay).toHaveBeenCalledTimes(1);
+
+    fake.holdSeeks = false;
+    fake.position = 59.95;
+    tick();
+    await settleSeeks();
+    expect(mockSeekTo).toHaveBeenCalledTimes(2);
+    expect(fake.position).toBe(30);
+  });
+
+  it('starts one count-in after the rewind finishes, even with queued updates at B', async () => {
+    const engine = require('../audioEngine');
+    await engine.loadTrack('file:///test.mp3');
+    tick();
+    engine.setMarkerA(30_000);
+    engine.setMarkerB(45_000);
+    const countIn = jest.fn();
+    engine.setLoopRestartHandler(countIn);
+    await engine.play();
+    mockSeekTo.mockClear();
+
+    fake.holdSeeks = true;
+    fake.position = 45;
+    tick();
+    tick({ playing: true, currentTime: 45.05 });
+    expect(fake.playing).toBe(false);
+    expect(mockSeekTo).toHaveBeenCalledTimes(1);
+    expect(countIn).not.toHaveBeenCalled();
+
+    releaseParkedSeeks();
+    await settleSeeks();
+    expect(fake.position).toBe(30);
+    expect(countIn).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops a waiting count-in when the user pauses during the rewind', async () => {
+    const engine = require('../audioEngine');
+    await engine.loadTrack('file:///test.mp3');
+    tick();
+    const countIn = jest.fn();
+    engine.setLoopRestartHandler(countIn);
+    await engine.play();
+
+    fake.holdSeeks = true;
+    reachEnd();
+    await engine.pause();
+    releaseParkedSeeks();
+    await settleSeeks();
+
+    expect(fake.playing).toBe(false);
+    expect(countIn).not.toHaveBeenCalled();
+  });
 });

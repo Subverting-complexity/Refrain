@@ -30,6 +30,7 @@ const DEFAULT_VOLUME = 1;
 // expo-audio reports time in seconds; the engine's public contract is in
 // milliseconds (markers, positionMs/durationMs), so convert at the boundary.
 const secToMs = (seconds: number): number => Math.round(seconds * 1000);
+const STATUS_UPDATE_INTERVAL_MS = 50;
 const msToSec = (ms: number): number => ms / 1000;
 
 function clampVolume(value: number): number {
@@ -153,9 +154,8 @@ function syncNativeRepeat(): void {
 const NATIVE_LOCK_SCREEN_SKIP_MS = 10_000;
 
 // How far a reported jump may sit from the native interval and still count as
-// one. Generous enough to absorb a status tick landing mid-seek (the player
-// reports every 100ms) without being wide enough to swallow an ordinary
-// playback advance.
+// one. Generous enough to absorb a status tick landing mid-seek without
+// being wide enough to swallow an ordinary playback advance.
 const LOCK_SCREEN_SKIP_TOLERANCE_MS = 750;
 
 // How many status updates a seek we issued ourselves may take to land before we
@@ -184,20 +184,23 @@ function markInternalSeek(targetMs: number): void {
 /** Seek the player and record it as internal. */
 async function seekInternal(targetMs: number): Promise<void> {
   if (!player) return;
+  supersedeLoopRewind();
   markInternalSeek(targetMs);
   await player.seekTo(msToSec(targetMs));
 }
 
-// How many times playback has been deliberately stopped. The loop restart at
-// the end of the track cannot run until its rewind has landed (see
-// `rewindToLoopStart`), which leaves a window in which something else can stop
-// playback on purpose: the user pressing pause exactly as the loop wraps, or
-// the marker-drag preview restoring a transport that was paused before the
-// drag. A restart armed before such a stop must not play over the top of it,
-// so it captures this count and drops itself if the count has moved on. Only
-// deliberate stops count — the player pausing itself at the end of the track
-// is what the restart exists to undo.
-let transportStopCount = 0;
+interface LoopRewind {
+  resumeAtEnd: boolean;
+  superseded: boolean;
+}
+
+let pendingLoopRewind: LoopRewind | null = null;
+
+// The seek may already be in the native queue. Guard its eventual handoff or
+// resume while continuing to suppress duplicate boundary updates.
+function supersedeLoopRewind(): void {
+  if (pendingLoopRewind) pendingLoopRewind.superseded = true;
+}
 
 /**
  * Start or stop playback and keep the OS media overlay in step.
@@ -218,7 +221,7 @@ function startPlayback(target: AudioPlayer): void {
 }
 
 function stopPlayback(target: AudioPlayer): void {
-  transportStopCount += 1;
+  supersedeLoopRewind();
   target.pause();
   if (Platform.OS === 'web') webMediaSession.setPlaybackState('paused');
 }
@@ -466,27 +469,39 @@ function detectLockScreenSkip(
   return { direction: delta > 0 ? 1 : -1, fromMs: previous };
 }
 
-/**
- * Rewind `target` to the loop start, reporting a failed seek as an error.
- *
- * Resolves to whether the rewind actually landed, and only once it has. A
- * caller that has to resume playback afterwards must wait for that: a player
- * sitting at the end of its item ignores play, so pressing play alongside the
- * seek rather than after it leaves the transport paused. Never rejects, so the
- * result can be ignored by the callers that only need the seek issued.
- */
-function rewindToLoopStart(
+async function completeLoopRewind(
   target: AudioPlayer,
-  toMs: number,
-): Promise<boolean> {
-  markInternalSeek(toMs);
-  return target.seekTo(msToSec(toMs)).then(
-    () => true,
-    (err: unknown) => {
-      reportSeekFailure(target, err);
-      return false;
-    },
-  );
+  region: LoopBounds,
+  monitoring: boolean,
+  countIn: (() => void) | null,
+  rewind: LoopRewind,
+): Promise<void> {
+  try {
+    markInternalSeek(region.a);
+    // iOS otherwise allows the seek to land on either side of marker A.
+    await target.seekTo(msToSec(region.a), 0, 0);
+
+    if (pendingLoopRewind !== rewind || rewind.superseded) return;
+    const monitor = monitorBounds();
+    const activeRegion =
+      monitor ?? regionBounds() ?? trackLoopBounds(currentState.durationMs);
+    if (
+      (monitor != null) !== monitoring ||
+      activeRegion?.a !== region.a ||
+      activeRegion.b !== region.b
+    ) {
+      return;
+    }
+    if (!monitoring && (!loopEnabled || countIn !== onLoopRestart)) return;
+
+    if (countIn) countIn();
+    // A player parked at its natural end ignores play until the seek lands.
+    else if (rewind.resumeAtEnd) startPlayback(target);
+  } catch (err) {
+    if (!rewind.superseded) reportSeekFailure(target, err);
+  } finally {
+    if (pendingLoopRewind === rewind) pendingLoopRewind = null;
+  }
 }
 
 function onPlaybackStatusUpdate(status: AudioStatus): void {
@@ -580,66 +595,30 @@ function onPlaybackStatusUpdate(status: AudioStatus): void {
       return;
     }
 
-    // Loop armed (or monitor active): rewind to the start.
-    const rewinding = player;
-    const rewound = rewindToLoopStart(rewinding, region.a);
-
-    if (boundaryAction === 'hand-off-to-count-in') {
-      // A per-loop count-in is registered: pause at A and hand off so the
-      // caller can run the lead-in before resuming.
-      //
-      // This hands off without waiting for the rewind, unlike the restart
-      // below. It is safe because the handler does not resume immediately: it
-      // runs a lead-in of at least a beat before calling play(), which is
-      // orders of magnitude longer than a seek, so the playhead has long since
-      // left the end of the track. If a zero-length count-in ever becomes
-      // possible, this needs the same wait the restart below uses.
-      stopPlayback(player);
-      currentState = { ...newState, positionMs: region.a, status: 'paused' };
-      notify(currentState);
-      // `hand-off-to-count-in` is only returned when a handler is registered;
-      // the optional call is what tells the compiler so.
-      onLoopRestart?.();
+    if (pendingLoopRewind) {
+      // B can be near the natural end. If the player gets there while the
+      // rewind is pending, the existing seek must resume playback when done.
+      if (status.didJustFinish) pendingLoopRewind.resumeAtEnd = true;
       return;
     }
 
-    // When the track reached its natural end, the player auto-pauses, so this
-    // is the one loop restart that has to press play again — and it must wait
-    // for the rewind to land first. `seekTo` is asynchronous, and a player
-    // still parked at the end of its item ignores play: iOS's AVPlayer drops
-    // the rate change outright. Playing first was therefore a no-op, and the
-    // loop died exactly where it wrapped around the end of the track — the
-    // playhead jumped back to the loop start and sat there paused. Every
-    // other restart keeps an already-playing player running, which is why
-    // only the wrap at the end stalled.
-    if (boundaryAction === 'rewind-and-resume') {
-      const stopsBefore = transportStopCount;
-      void rewound
-        .then((landed) => {
-          if (!landed) return;
-          // Teardown or a track change can land in the gap; resuming then
-          // would start whichever track replaced this one.
-          if (player !== rewinding) return;
-          // A deliberate stop during the rewind wins. Pressing pause exactly
-          // as the loop wraps, or releasing a dragged marker so the preview
-          // restores a transport that was paused, must leave playback stopped
-          // rather than be played over by a restart armed before it.
-          if (transportStopCount !== stopsBefore) return;
-          startPlayback(rewinding);
-        })
-        .catch(() => {
-          // `startPlayback` reaches the player directly, so it can still throw
-          // against one released between the guard above and the call. A
-          // resume that misses is not worth reporting over the loop, and this
-          // must not escape as an unhandled rejection.
-        });
-    }
-    // Publish the loop restart immediately so the cursor jumps cleanly
-    // back to marker A instead of stalling at the overshoot position
-    // (up to updateInterval past marker B) until the next status update
-    // arrives. Force 'playing' because a didJustFinish override may have
-    // set the status to 'paused'.
-    currentState = { ...newState, positionMs: region.a, status: 'playing' };
+    const target = player;
+    const countIn =
+      boundaryAction === 'hand-off-to-count-in' ? onLoopRestart : null;
+    if (countIn) stopPlayback(target);
+
+    const rewind: LoopRewind = {
+      resumeAtEnd: boundaryAction === 'rewind-and-resume',
+      superseded: false,
+    };
+    pendingLoopRewind = rewind;
+    // Publish A immediately so the cursor does not stall beyond B.
+    currentState = {
+      ...newState,
+      positionMs: region.a,
+      status: countIn ? 'paused' : 'playing',
+    };
+    void completeLoopRewind(target, region, monitor != null, countIn, rewind);
     notify(currentState);
     return;
   }
@@ -722,7 +701,10 @@ async function loadTrackImpl(
       interruptionMode: 'doNotMix',
     });
 
-    const newPlayer = createAudioPlayer({ uri }, { updateInterval: 100 });
+    const newPlayer = createAudioPlayer(
+      { uri },
+      { updateInterval: STATUS_UPDATE_INTERVAL_MS },
+    );
     created = newPlayer;
     // Seed the current volume so the very first frame plays at the persisted
     // level; setVolume() handles later live changes.
@@ -849,6 +831,8 @@ export async function play(): Promise<void> {
   // mutable module binding, so it cannot catch this.
   const target = player;
   if (!target) return;
+  const rewindWasPending = pendingLoopRewind != null;
+  supersedeLoopRewind();
   // Resume the audio graph on this user gesture so iOS's autoplay policy
   // can't leave the rerouted output silently suspended.
   if (webGainActive) webAudioGain.resume();
@@ -876,15 +860,17 @@ export async function play(): Promise<void> {
     // at B, or a fresh play before A, begins at the loop start. A pause in
     // the middle of the region still resumes in place.
     if (
+      rewindWasPending ||
       currentState.positionMs < region.a ||
       currentState.positionMs >= region.b
     ) {
       await seekInternal(region.a);
     }
   } else if (
-    currentState.status === 'paused' &&
-    currentState.positionMs >= currentState.durationMs &&
-    currentState.durationMs > 0
+    rewindWasPending ||
+    (currentState.status === 'paused' &&
+      currentState.positionMs >= currentState.durationMs &&
+      currentState.durationMs > 0)
   ) {
     // Same reasoning as `trackLoopBounds`: a restored A past the end would
     // seek to a point the player clamps back to the end, so Play would appear
@@ -907,7 +893,7 @@ export async function stop(): Promise<void> {
   // its rewind cannot resume the track the user just stopped. Recorded before
   // the best-effort block below, because the intent to stop stands whether or
   // not the pause reaches a still-live player.
-  transportStopCount += 1;
+  supersedeLoopRewind();
   // expo-audio has no stop(); emulate by pausing and rewinding. stop() runs
   // unserialized relative to load/unload, so the player can be removed
   // mid-call (e.g. tapping Stop then immediately navigating away) — pausing or
@@ -1130,6 +1116,7 @@ export function updateMonitor(centerMs: number): void {
     const now = Date.now();
     if (now - monitorFollowAt < MONITOR_FOLLOW_INTERVAL_MS) return;
     monitorFollowAt = now;
+    supersedeLoopRewind();
     markInternalSeek(monitorWindow.start);
     player.seekTo(msToSec(monitorWindow.start)).catch(() => {
       // Best-effort: a failed follow-seek must not break the drag.
@@ -1190,6 +1177,7 @@ async function unloadTrackImpl(): Promise<void> {
   // it reports can't be read as a jump from the outgoing track's playhead.
   lastReportedPositionMs = null;
   pendingSeek = null;
+  pendingLoopRewind = null;
   if (webGainActive) {
     webAudioGain.detach();
     webGainActive = false;
