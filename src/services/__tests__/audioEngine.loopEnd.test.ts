@@ -24,6 +24,7 @@ const DURATION_SEC = 60;
 const fake = {
   position: 0,
   playing: false,
+  loop: false,
   // While set, seeks park instead of completing, so a test can decide what
   // else happens inside the window a seek is in flight.
   holdSeeks: false,
@@ -83,6 +84,12 @@ jest.mock('expo-audio', () => ({
       },
       setActiveForLockScreen: jest.fn(),
       clearLockScreenControls: jest.fn(),
+      get loop() {
+        return fake.loop;
+      },
+      set loop(value: boolean) {
+        fake.loop = value;
+      },
     };
     Object.defineProperty(player, 'volume', {
       get: () => 1,
@@ -145,8 +152,46 @@ describe('audioEngine: looping around the end of the track', () => {
     statusCallback = null;
     fake.position = 0;
     fake.playing = false;
+    fake.loop = false;
     fake.holdSeeks = false;
     fake.parked = [];
+  });
+
+  it('leaves a whole-track native wrap to the player, including a 10s wrap', async () => {
+    const engine = require('../audioEngine');
+    await engine.loadTrack('file:///test.mp3');
+    expect(fake.loop).toBe(true);
+    await engine.play();
+
+    tick({ currentTime: 10, duration: 10, loop: fake.loop });
+    tick({ currentTime: 0.1, duration: 10, loop: fake.loop });
+
+    expect(engine.getState()).toMatchObject({
+      status: 'playing',
+      positionMs: 100,
+    });
+    expect(mockSeekTo).not.toHaveBeenCalled();
+    expect(mockPlay).toHaveBeenCalledTimes(1);
+  });
+
+  it('yields native repeat to marker ranges, count-ins and previews', async () => {
+    const engine = require('../audioEngine');
+    await engine.loadTrack('file:///test.mp3');
+    tick();
+    engine.setMarkerA(1000);
+    expect(fake.loop).toBe(false);
+    engine.clearMarkers();
+    expect(fake.loop).toBe(true);
+    engine.setLoopRestartHandler(jest.fn());
+    expect(fake.loop).toBe(false);
+    engine.setLoopRestartHandler(null);
+    expect(fake.loop).toBe(true);
+    await engine.startMonitor(3000);
+    expect(fake.loop).toBe(false);
+    await engine.stopMonitor();
+    expect(fake.loop).toBe(true);
+    engine.setLoopEnabled(false);
+    expect(fake.loop).toBe(false);
   });
 
   it('keeps playing when the whole-track loop wraps at the end', async () => {
@@ -308,5 +353,82 @@ describe('audioEngine: looping around the end of the track', () => {
 
     expect(fake.position).toBe(30);
     expect(fake.playing).toBe(true);
+  });
+
+  it('seeks once for duplicate updates at B and resumes if the track ends during the seek', async () => {
+    const engine = require('../audioEngine');
+    await engine.loadTrack('file:///test.mp3');
+    tick();
+    engine.setMarkerA(30_000);
+    engine.setMarkerB(59_900);
+    await engine.play();
+    mockSeekTo.mockClear();
+    mockPlay.mockClear();
+
+    fake.holdSeeks = true;
+    fake.position = 59.95;
+    tick();
+    tick({ currentTime: 59.98 });
+    reachEnd();
+
+    expect(mockSeekTo).toHaveBeenCalledTimes(1);
+    expect(mockSeekTo).toHaveBeenCalledWith(30, 0, 0);
+    expect(mockPlay).not.toHaveBeenCalled();
+
+    releaseParkedSeeks();
+    await settleSeeks();
+    expect(fake.position).toBe(30);
+    expect(fake.playing).toBe(true);
+    expect(mockPlay).toHaveBeenCalledTimes(1);
+
+    fake.holdSeeks = false;
+    fake.position = 59.95;
+    tick();
+    await settleSeeks();
+    expect(mockSeekTo).toHaveBeenCalledTimes(2);
+    expect(fake.position).toBe(30);
+  });
+
+  it('starts one count-in after the rewind finishes, even with queued updates at B', async () => {
+    const engine = require('../audioEngine');
+    await engine.loadTrack('file:///test.mp3');
+    tick();
+    engine.setMarkerA(30_000);
+    engine.setMarkerB(45_000);
+    const countIn = jest.fn();
+    engine.setLoopRestartHandler(countIn);
+    await engine.play();
+    mockSeekTo.mockClear();
+
+    fake.holdSeeks = true;
+    fake.position = 45;
+    tick();
+    tick({ playing: true, currentTime: 45.05 });
+    expect(fake.playing).toBe(false);
+    expect(mockSeekTo).toHaveBeenCalledTimes(1);
+    expect(countIn).not.toHaveBeenCalled();
+
+    releaseParkedSeeks();
+    await settleSeeks();
+    expect(fake.position).toBe(30);
+    expect(countIn).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops a waiting count-in when the user pauses during the rewind', async () => {
+    const engine = require('../audioEngine');
+    await engine.loadTrack('file:///test.mp3');
+    tick();
+    const countIn = jest.fn();
+    engine.setLoopRestartHandler(countIn);
+    await engine.play();
+
+    fake.holdSeeks = true;
+    reachEnd();
+    await engine.pause();
+    releaseParkedSeeks();
+    await settleSeeks();
+
+    expect(fake.playing).toBe(false);
+    expect(countIn).not.toHaveBeenCalled();
   });
 });

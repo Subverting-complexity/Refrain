@@ -16,11 +16,20 @@ const BEATS_PER_BAR = 4;
 // The count-in ticks once per second so the audible click lines up exactly with
 // the on-screen number (3 → 2 → 1). One tick = one second = one click.
 const TICK_MS = 1000;
+const CLICK_READY_TIMEOUT_MS = TICK_MS;
+
+interface CountIn {
+  click: AudioPlayer | null;
+  clickPending: boolean;
+  missedClick: boolean;
+  onFinished: (missedClick: boolean) => void;
+}
 
 let currentState: CountdownState = { ...IDLE_STATE };
 const listeners = new Set<CountdownListener>();
 let timerId: ReturnType<typeof setTimeout> | null = null;
 let clickPlayer: AudioPlayer | null = null;
+let cancelClickWait: (() => void) | null = null;
 let startTimestamp = 0;
 // Identifies the count-in currently allowed to run. `start` awaits the click
 // asset before it schedules anything, so a second start (a double-tapped play,
@@ -47,13 +56,53 @@ export function computeTotalBeats(duration: CountdownDuration): number {
   return Math.max(1, Math.round(duration.seconds));
 }
 
-async function loadClick(): Promise<void> {
-  if (clickPlayer) return;
+function loadClick(): AudioPlayer | null {
+  if (clickPlayer) return clickPlayer;
   try {
     clickPlayer = createAudioPlayer(require('../../assets/click.wav'));
   } catch {
     clickPlayer = null;
   }
+  return clickPlayer;
+}
+
+function removeClick(): void {
+  const target = clickPlayer;
+  clickPlayer = null;
+  try {
+    target?.remove();
+  } catch {
+    // A failed player must not prevent the next count-in from trying again.
+  }
+}
+
+async function waitForClick(target: AudioPlayer): Promise<boolean> {
+  if (target.isLoaded) return true;
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const subscription = target.addListener(
+      'playbackStatusUpdate',
+      (status) => {
+        if (status.error) finish(false);
+        else if (status.isLoaded) finish(true);
+      },
+    );
+    const timeout = setTimeout(() => finish(false), CLICK_READY_TIMEOUT_MS);
+    cancelClickWait = () => finish(false);
+
+    function finish(ready: boolean) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      cancelClickWait = null;
+      resolve(ready);
+      subscription.remove();
+    }
+
+    // Read again in case the player finished loading as we subscribed.
+    if (target.isLoaded) finish(true);
+  });
 }
 
 /**
@@ -61,39 +110,42 @@ async function loadClick(): Promise<void> {
  * asset decodes. Safe to call repeatedly; a no-op once loaded.
  */
 export async function preload(): Promise<void> {
-  await loadClick();
+  loadClick();
 }
 
-async function playClick(): Promise<void> {
-  if (!clickPlayer) return;
+async function playClick(run: number, countIn: CountIn): Promise<void> {
+  const target = countIn.click;
+  if (!target) return;
+  if (countIn.clickPending) {
+    countIn.missedClick = true;
+    return;
+  }
+  countIn.clickPending = true;
+  const beat = currentState.currentBeat;
   try {
-    await clickPlayer.seekTo(0);
-    clickPlayer.play();
+    await target.seekTo(0, 0, 0);
+    if (run !== runId || currentState.phase !== 'counting') return;
+    if (currentState.currentBeat === beat) target.play();
+    else countIn.missedClick = true;
   } catch {
-    // best-effort
+    countIn.missedClick = true;
+  } finally {
+    countIn.clickPending = false;
   }
 }
 
 // Schedule the next tick with drift correction: anchor every beat to the
 // original start so accumulated setTimeout slop can't make the count-in drift.
 // `run` is the id of the count-in this tick belongs to (see `runId`).
-function scheduleNext(
-  run: number,
-  config: CountdownConfig,
-  onFinished: () => void,
-): void {
+function scheduleNext(run: number, countIn: CountIn): void {
   const nextBeat = currentState.currentBeat + 1;
   const delay = Math.max(0, startTimestamp + nextBeat * TICK_MS - Date.now());
   timerId = setTimeout(() => {
-    void tick(run, config, onFinished);
+    tick(run, countIn);
   }, delay);
 }
 
-async function tick(
-  run: number,
-  config: CountdownConfig,
-  onFinished: () => void,
-): Promise<void> {
+function tick(run: number, countIn: CountIn): void {
   if (run !== runId) return;
   if (currentState.phase !== 'counting') return;
 
@@ -107,7 +159,10 @@ async function tick(
       displayValue: 0,
     };
     notify(currentState);
-    onFinished();
+    if (run === runId) {
+      if (countIn.clickPending) removeClick();
+      countIn.onFinished(countIn.missedClick || countIn.clickPending);
+    }
     return;
   }
 
@@ -122,31 +177,40 @@ async function tick(
   };
   notify(currentState);
 
-  if (config.mode === 'metronome') {
-    await playClick();
-    if (run !== runId) return;
-  }
-
-  scheduleNext(run, config, onFinished);
+  if (run !== runId) return;
+  scheduleNext(run, countIn);
+  void playClick(run, countIn);
 }
 
 export async function start(
   config: CountdownConfig,
-  onFinished: () => void,
+  onFinished: (missedClick: boolean) => void,
 ): Promise<void> {
   cancel();
   const run = ++runId;
 
   if (!config.enabled) {
-    onFinished();
+    onFinished(false);
     return;
   }
 
   const totalBeats = computeTotalBeats(config.duration);
 
+  const countIn: CountIn = {
+    click: null,
+    clickPending: false,
+    missedClick: false,
+    onFinished,
+  };
   if (config.mode === 'metronome') {
-    await loadClick();
+    const target = loadClick();
+    const ready = target
+      ? await waitForClick(target).catch(() => false)
+      : false;
     if (run !== runId) return;
+    countIn.click = ready ? target : null;
+    countIn.missedClick = !ready;
+    if (!ready) removeClick();
   }
 
   startTimestamp = Date.now();
@@ -161,18 +225,16 @@ export async function start(
 
   // Click on the very first second (the downbeat) so there's an immediate beat
   // instead of a silent gap before the first tick.
-  if (config.mode === 'metronome') {
-    await playClick();
-    if (run !== runId) return;
-  }
-
-  scheduleNext(run, config, onFinished);
+  if (run !== runId) return;
+  scheduleNext(run, countIn);
+  void playClick(run, countIn);
 }
 
 export function cancel(): void {
   // Retire the current run so a `start` still suspended on its click-asset
   // await can't schedule a tick loop after this cancel.
   runId++;
+  cancelClickWait?.();
   if (timerId != null) {
     clearTimeout(timerId);
     timerId = null;
@@ -185,10 +247,7 @@ export function cancel(): void {
 
 export async function unload(): Promise<void> {
   cancel();
-  if (clickPlayer) {
-    clickPlayer.remove();
-    clickPlayer = null;
-  }
+  removeClick();
 }
 
 export function subscribe(cb: CountdownListener): () => void {

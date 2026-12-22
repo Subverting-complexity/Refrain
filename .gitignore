@@ -34,7 +34,7 @@ tools/ps/android-build-log.json
 # the next release's clean-tree check fail on the previous release's own state.
 tools/release-state.json
 
-# github-workflow plugin per-session scratch (claim refs, plan notes)
+# synergy plugin per-session scratch (claim refs, plan notes)
 .claude/plan.md
 .claude/claim-issue-*.sha
 .claude/claim-pr-*.sha
@@ -67,7 +67,7 @@ graphify-out/cache/ast/
 
 expo-env.d.ts
 # @end expo-cli
-# github-workflow plugin per-session scratch (preflight marker, config projection)
+# synergy plugin per-session scratch (preflight marker, config projection)
 .claude/preflight-passed.txt
 .claude/projected-config.md
 
@@ -80,7 +80,7 @@ expo-env.d.ts
 /android/
 /ios/
 
-# github-workflow plugin scratch files (per-session, never commit)
+# synergy plugin scratch files (per-session, never commit)
 .claude/bulk-set.json
 .claude/label-cache.json
 .claude/candidates.json
