@@ -11,6 +11,8 @@ import { Platform } from 'react-native';
 import * as bounds from './audioEngineBounds';
 import { LoopBounds, MonitorWindow } from './audioEngineBounds';
 import { createMarkerPersistence } from './audioEngineMarkers';
+import { createBackgroundLoop } from './backgroundLoop';
+import { cancel as cancelCountIn } from './countdownEngine';
 import * as settingsStore from './settingsStore';
 import {
   DEFAULT_SKIP_PREFERENCE,
@@ -19,7 +21,7 @@ import {
 } from './skipIntervalStore';
 import * as webAudioGain from './webAudioGain';
 import * as webMediaSession from './webMediaSession';
-import { PlaybackState, PlaybackStatus } from '../types';
+import { CountdownConfig, PlaybackState, PlaybackStatus } from '../types';
 import { errorMessage } from '../utils/errorMessage';
 
 export type PlaybackListener = (state: PlaybackState) => void;
@@ -51,6 +53,11 @@ let loopEnabled = true;
 // count-in is configured), the engine pauses at A and hands off so the
 // caller can run a lead-in before resuming. Null = loop continues seamlessly.
 let onLoopRestart: (() => void) | null = null;
+let loopCountIn: CountdownConfig | null = null;
+let backgroundLoop: ReturnType<typeof createBackgroundLoop> = null;
+let nativeBackgroundOwnsLoop = false;
+let restoringForegroundSource = false;
+let playRequest = 0;
 
 // App-level playback volume (0..1). Applied to every loaded track and
 // persisted so it survives reload and track changes.
@@ -136,6 +143,23 @@ function syncNativeRepeat(): void {
     const repeat = canRepeatWholeTrack();
     if (target.loop !== repeat) target.loop = repeat;
   });
+  void syncBackgroundLoop();
+}
+
+function syncBackgroundLoop(durationMs = currentState.durationMs) {
+  if (!backgroundLoop) return;
+  const region =
+    loopEnabled &&
+    !monitorActive &&
+    !restoringTransport &&
+    !canRepeatWholeTrack()
+      ? (regionBounds(durationMs) ?? trackLoopBounds(durationMs))
+      : null;
+  return backgroundLoop.update(
+    durationMs > 0 ? region : null,
+    durationMs,
+    loopCountIn,
+  );
 }
 
 // --- Lock-screen skip interception (native) ---------------------------------
@@ -184,6 +208,7 @@ function markInternalSeek(targetMs: number): void {
 /** Seek the player and record it as internal. */
 async function seekInternal(targetMs: number): Promise<void> {
   if (!player) return;
+  cancelPendingLoopCountIn();
   supersedeLoopRewind();
   markInternalSeek(targetMs);
   await player.seekTo(msToSec(targetMs));
@@ -221,6 +246,7 @@ function startPlayback(target: AudioPlayer): void {
 }
 
 function stopPlayback(target: AudioPlayer): void {
+  playRequest += 1;
   supersedeLoopRewind();
   target.pause();
   if (Platform.OS === 'web') webMediaSession.setPlaybackState('paused');
@@ -462,6 +488,18 @@ function detectLockScreenSkip(
     return null;
   }
 
+  // The same applies to a marker range the native player repeats while locked.
+  if (nativeBackgroundOwnsLoop) {
+    const region = regionBounds() ?? trackLoopBounds(currentState.durationMs);
+    if (
+      region &&
+      previous >= region.b - LOCK_SCREEN_SKIP_TOLERANCE_MS &&
+      positionMs <= region.a + LOCK_SCREEN_SKIP_TOLERANCE_MS
+    ) {
+      return null;
+    }
+  }
+
   const delta = positionMs - previous;
   const offBy = Math.abs(Math.abs(delta) - NATIVE_LOCK_SCREEN_SKIP_MS);
   if (offBy > LOCK_SCREEN_SKIP_TOLERANCE_MS) return null;
@@ -498,6 +536,7 @@ async function completeLoopRewind(
     // A player parked at its natural end ignores play until the seek lands.
     else if (rewind.resumeAtEnd) startPlayback(target);
   } catch (err) {
+    if (countIn && pendingLoopRewind === rewind) cancelPendingLoopCountIn();
     if (!rewind.superseded) reportSeekFailure(target, err);
   } finally {
     if (pendingLoopRewind === rewind) pendingLoopRewind = null;
@@ -505,6 +544,24 @@ async function completeLoopRewind(
 }
 
 function onPlaybackStatusUpdate(status: AudioStatus): void {
+  const nativeOwnsLoop =
+    (status as AudioStatus & { refrainBackgroundLoop?: boolean })
+      .refrainBackgroundLoop === true;
+  if (nativeOwnsLoop !== nativeBackgroundOwnsLoop) {
+    nativeBackgroundOwnsLoop = nativeOwnsLoop;
+    restoringForegroundSource = !nativeOwnsLoop;
+    lastReportedPositionMs = null;
+    pendingSeek = null;
+    supersedeLoopRewind();
+    // Only a loop's own count-in moves to the native lead-in. Any other
+    // count-in, or a play still in progress, must finish here or the track
+    // would never start.
+    if (nativeOwnsLoop && backgroundLoop?.isCountInPending()) {
+      playRequest += 1;
+      cancelPendingLoopCountIn();
+      cancelCountIn();
+    }
+  }
   if (status.error) {
     currentState = {
       status: 'error',
@@ -519,6 +576,12 @@ function onPlaybackStatusUpdate(status: AudioStatus): void {
     notify(currentState);
     return;
   }
+
+  // Both native source swaps can emit an unloaded snapshot. Keep the
+  // original track duration through that gap so the screen doesn't tear
+  // down the count-in settings as the app locks or unlocks.
+  if (!status.isLoaded && (nativeOwnsLoop || restoringForegroundSource)) return;
+  restoringForegroundSource = false;
 
   const newState = parseStatus(status);
 
@@ -546,6 +609,13 @@ function onPlaybackStatusUpdate(status: AudioStatus): void {
     }
   }
 
+  // The native player handles the loop boundary while it owns the source.
+  if (nativeOwnsLoop) {
+    currentState = newState;
+    notify(currentState);
+    return;
+  }
+
   if (status.isLoaded && status.didJustFinish) {
     newState.status = 'paused';
     newState.positionMs = newState.durationMs;
@@ -558,6 +628,9 @@ function onPlaybackStatusUpdate(status: AudioStatus): void {
   reconcileMarkersToDuration(newState.durationMs);
   newState.markerA = markerA;
   newState.markerB = markerB;
+  if (status.isLoaded && newState.durationMs !== currentState.durationMs) {
+    void syncBackgroundLoop(newState.durationMs);
+  }
 
   // The monitor window, when active, overrides the A/B region: the preview
   // loops its own window and always rewinds (it ignores the loop toggle and
@@ -605,7 +678,10 @@ function onPlaybackStatusUpdate(status: AudioStatus): void {
     const target = player;
     const countIn =
       boundaryAction === 'hand-off-to-count-in' ? onLoopRestart : null;
-    if (countIn) stopPlayback(target);
+    if (countIn) {
+      stopPlayback(target);
+      backgroundLoop?.setCountInPending(true);
+    }
 
     const rewind: LoopRewind = {
       resumeAtEnd: boundaryAction === 'rewind-and-resume',
@@ -703,7 +779,10 @@ async function loadTrackImpl(
 
     const newPlayer = createAudioPlayer(
       { uri },
-      { updateInterval: STATUS_UPDATE_INTERVAL_MS },
+      {
+        updateInterval: STATUS_UPDATE_INTERVAL_MS,
+        keepAudioSessionActive: Platform.OS === 'ios',
+      },
     );
     created = newPlayer;
     // Seed the current volume so the very first frame plays at the persisted
@@ -731,6 +810,9 @@ async function loadTrackImpl(
       onPlaybackStatusUpdate,
     );
     player = newPlayer;
+    if (Platform.OS !== 'web') {
+      backgroundLoop = createBackgroundLoop(newPlayer, uri);
+    }
 
     // On web, try to route through a Web Audio gain graph so volume actually
     // attenuates on iOS Safari. On success the media element plays at full
@@ -831,6 +913,8 @@ export async function play(): Promise<void> {
   // mutable module binding, so it cannot catch this.
   const target = player;
   if (!target) return;
+  const request = ++playRequest;
+  cancelPendingLoopCountIn();
   const rewindWasPending = pendingLoopRewind != null;
   supersedeLoopRewind();
   // Resume the audio graph on this user gesture so iOS's autoplay policy
@@ -851,7 +935,11 @@ export async function play(): Promise<void> {
     await bestEffortAsync(() => setIsAudioActiveAsync(true));
   }
 
-  if (player !== target) return;
+  if (player !== target || request !== playRequest) return;
+  if (backgroundLoop && !nativeBackgroundOwnsLoop) {
+    await syncBackgroundLoop();
+    if (player !== target || request !== playRequest) return;
+  }
 
   const region = regionBounds();
   if (region) {
@@ -877,16 +965,19 @@ export async function play(): Promise<void> {
     // to do nothing.
     await seekInternal(usableMarkerA(currentState.durationMs));
   }
-  if (player !== target) return;
+  if (player !== target || request !== playRequest) return;
   startPlayback(target);
 }
 
 export async function pause(): Promise<void> {
+  cancelPendingLoopCountIn();
   if (!player) return;
   stopPlayback(player);
 }
 
 export async function stop(): Promise<void> {
+  cancelPendingLoopCountIn();
+  playRequest += 1;
   const outgoing = player;
   if (!outgoing) return;
   // Counted like any other deliberate stop, so a loop restart still waiting on
@@ -929,11 +1020,11 @@ export async function stop(): Promise<void> {
  */
 
 /** @see bounds.regionBounds */
-function regionBounds(): LoopBounds | null {
+function regionBounds(durationMs = currentState.durationMs): LoopBounds | null {
   return bounds.regionBounds({
     markerA,
     markerB,
-    durationMs: currentState.durationMs,
+    durationMs,
   });
 }
 
@@ -1162,9 +1253,18 @@ export async function stopMonitor(): Promise<void> {
  * playing straight through, letting the caller run a per-loop count-in and
  * resume via play(). Safe to call repeatedly; only the latest handler is kept.
  */
-export function setLoopRestartHandler(handler: (() => void) | null): void {
+export function setLoopRestartHandler(
+  handler: (() => void) | null,
+  config?: CountdownConfig,
+): void {
   onLoopRestart = handler;
+  loopCountIn = handler && config ? config : null;
+  if (!handler) cancelPendingLoopCountIn();
   syncNativeRepeat();
+}
+
+export function cancelPendingLoopCountIn(): void {
+  backgroundLoop?.setCountInPending(false);
 }
 
 async function unloadTrackImpl(): Promise<void> {
@@ -1178,6 +1278,10 @@ async function unloadTrackImpl(): Promise<void> {
   lastReportedPositionMs = null;
   pendingSeek = null;
   pendingLoopRewind = null;
+  backgroundLoop?.dispose();
+  backgroundLoop = null;
+  nativeBackgroundOwnsLoop = false;
+  restoringForegroundSource = false;
   if (webGainActive) {
     webAudioGain.detach();
     webGainActive = false;
@@ -1228,6 +1332,7 @@ async function unloadTrackImpl(): Promise<void> {
   // leak into the next track and pause the loop for a track that never armed
   // one. The player re-registers it from the count-in config when needed.
   onLoopRestart = null;
+  loopCountIn = null;
   currentState = idleState();
   notify(currentState);
 }

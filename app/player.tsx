@@ -90,6 +90,7 @@ export default function PlayerScreen() {
     commitMarkerPlacement,
     setLoopEnabled,
     setLoopRestartHandler,
+    cancelPendingLoopCountIn,
     setVolume,
     startMonitor,
     updateMonitor,
@@ -279,8 +280,12 @@ export default function PlayerScreen() {
     countdownConfig,
     setCountdownConfig,
     playWithCountdown,
-    cancelCountdown,
+    cancelCountdown: cancelVisualCountdown,
   } = useCountdown({ onPlay: play, onClickError: handleCountInClickError });
+  const cancelCountdown = useCallback(() => {
+    cancelPendingLoopCountIn();
+    cancelVisualCountdown();
+  }, [cancelPendingLoopCountIn, cancelVisualCountdown]);
 
   const playbackReady = durationMs > 0;
 
@@ -296,15 +301,14 @@ export default function PlayerScreen() {
     ) {
       setLoopRestartHandler(() => {
         void playWithCountdown();
-      });
+      }, countdownConfig);
     } else {
       setLoopRestartHandler(null);
     }
     return () => setLoopRestartHandler(null);
   }, [
     playbackReady,
-    countdownConfig.enabled,
-    countdownConfig.repeat,
+    countdownConfig,
     setLoopRestartHandler,
     playWithCountdown,
   ]);

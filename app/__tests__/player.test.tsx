@@ -36,6 +36,7 @@ const mockAudioPlayerState = {
   commitMarkerPlacement: jest.fn().mockResolvedValue(undefined),
   setLoopEnabled: jest.fn(),
   setLoopRestartHandler: jest.fn(),
+  cancelPendingLoopCountIn: jest.fn(),
   setVolume: jest.fn(),
   // Promise-returning, like the real engine functions — callers attach a
   // rejection handler to them.
@@ -509,7 +510,7 @@ describe('PlayerScreen count-in loop handler', () => {
       });
       expect(
         mockAudioPlayerState.setLoopRestartHandler,
-      ).toHaveBeenLastCalledWith(expect.any(Function));
+      ).toHaveBeenLastCalledWith(expect.any(Function), mockCountdownConfig);
     } finally {
       mockAudioPlayerState.durationMs = duration;
     }

@@ -1,0 +1,664 @@
+diff --git a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioModule.kt b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioModule.kt
+index 992239b..0c1e259 100644
+--- a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioModule.kt
++++ b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioModule.kt
+@@ -26,6 +26,8 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
+ import androidx.media3.exoplayer.dash.DashMediaSource
+ import androidx.media3.exoplayer.hls.HlsMediaSource
+ import androidx.media3.exoplayer.smoothstreaming.SsMediaSource
++import androidx.media3.exoplayer.source.ClippingMediaSource
++import androidx.media3.exoplayer.source.ConcatenatingMediaSource2
+ import androidx.media3.exoplayer.source.MediaSource
+ import androidx.media3.exoplayer.source.ProgressiveMediaSource
+ import expo.modules.interfaces.permissions.Permissions
+@@ -292,6 +294,9 @@ class AudioModule : Module() {
+             playable.pause()
+           }
+         }
++      } else {
++        // Already on the main thread, where runOnMain would wait for itself.
++        players.values.forEach { it.setRefrainBackgrounded(true) }
+       }
+       if (!allowsBackgroundRecording) {
+         recorders.values.forEach { recorder ->
+@@ -303,6 +308,7 @@ class AudioModule : Module() {
+     }
+ 
+     OnActivityEntersForeground {
++      players.values.forEach { it.setRefrainBackgrounded(false) }
+       if (!shouldPlayInBackground) {
+         if (!shouldPlayInSilentMode()) {
+           return@OnActivityEntersForeground
+@@ -394,15 +400,11 @@ class AudioModule : Module() {
+ 
+       Property("loop") { player ->
+         runOnMain {
+-          player.ref.repeatMode == Player.REPEAT_MODE_ONE
++          player.refrainLooping
+         }
+       }.set { player, isLooping: Boolean ->
+         runOnMain {
+-          player.ref.repeatMode = if (isLooping) {
+-            Player.REPEAT_MODE_ONE
+-          } else {
+-            Player.REPEAT_MODE_OFF
+-          }
++          player.refrainLooping = isLooping
+         }
+       }
+ 
+@@ -535,6 +537,14 @@ class AudioModule : Module() {
+         player.seekTo(seekTime)
+       }.runOnQueue(Queues.MAIN)
+ 
++      AsyncFunction("setRefrainBackgroundLoop") { player: AudioPlayer, request: RefrainLoopRequest? ->
++        player.setRefrainLoopProgram(request?.let(::createRefrainLoopProgram))
++      }.runOnQueue(Queues.MAIN)
++
++      AsyncFunction("setRefrainCountInPending") { player: AudioPlayer, pending: Boolean ->
++        player.setRefrainCountInPending(pending)
++      }.runOnQueue(Queues.MAIN)
++
+       Function("setPlaybackRate") { player: AudioPlayer, rate: Float ->
+         appContext.mainQueue.launch {
+           player.setPlaybackRate(rate)
+@@ -858,6 +868,29 @@ class AudioModule : Module() {
+     }
+   }
+ 
++  private fun createRefrainLoopProgram(request: RefrainLoopRequest): RefrainLoopProgram {
++    require(request.startMs >= 0 && request.endMs > request.startMs && request.endMs <= request.durationMs)
++    require(request.beats in 0..16)
++    val uri = requireNotNull(request.uri)
++    require(uri.toUri().scheme == "file")
++    val track = requireNotNull(createMediaItem(AudioSource(uri, null)))
++    val clip = ClippingMediaSource.Builder(track)
++      .setStartPositionMs(request.startMs)
++      .setEndPositionMs(request.endMs)
++      .build()
++
++    if (request.beats == 0) return RefrainLoopProgram(request, clip)
++
++    val beat = requireNotNull(request.beatUri)
++    require(beat.toUri().scheme == "file")
++    val sequence = ConcatenatingMediaSource2.Builder()
++    repeat(request.beats) {
++      sequence.add(requireNotNull(createMediaItem(AudioSource(beat, null))), 1000L)
++    }
++    sequence.add(clip, request.endMs - request.startMs)
++    return RefrainLoopProgram(request, sequence.build())
++  }
++
+   private fun createMediaItem(source: AudioSource?): MediaSource? = source?.uri?.let { uriString ->
+     val uri = uriString.toUri()
+     val mediaItem = when {
+diff --git a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioPlayer.kt b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioPlayer.kt
+index c76a9fd..87289e5 100644
+--- a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioPlayer.kt
++++ b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioPlayer.kt
+@@ -78,6 +78,19 @@ class AudioPlayer(
+ 
+   private var samplingEnabled = false
+   private var visualizer: Visualizer? = null
++  private var fullSource: MediaSource? = null
++  private var refrainPrepared: RefrainLoopProgram? = null
++  private var refrainActive: RefrainLoopProgram? = null
++  private var refrainBackgrounded = false
++  private var refrainCountInPending = false
++  private var fullSourceRepeatMode = Player.REPEAT_MODE_OFF
++
++  var refrainLooping: Boolean
++    get() = (if (refrainActive != null) fullSourceRepeatMode else ref.repeatMode) == Player.REPEAT_MODE_ONE
++    set(loop) {
++      fullSourceRepeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
++      if (refrainActive == null) ref.repeatMode = fullSourceRepeatMode
++    }
+   private val context by lazy {
+     appContext.reactContext
+       ?: throw Exceptions.ReactContextLost()
+@@ -91,12 +104,56 @@ class AudioPlayer(
+   }
+ 
+   fun setMediaSource(source: MediaSource) {
++    fullSource = source
+     previousPlaybackState = Player.STATE_IDLE
+     ref.setMediaSource(source)
+     ref.prepare()
+     startUpdating()
+   }
+ 
++  fun setRefrainLoopProgram(program: RefrainLoopProgram?) {
++    refrainPrepared = program
++    updateRefrainSource()
++  }
++
++  fun setRefrainBackgrounded(backgrounded: Boolean) {
++    refrainBackgrounded = backgrounded
++    updateRefrainSource()
++  }
++
++  fun setRefrainCountInPending(pending: Boolean) {
++    refrainCountInPending = pending
++  }
++
++  private fun updateRefrainSource() {
++    val program = if (refrainBackgrounded) refrainPrepared else null
++    if (program === refrainActive) return
++    val source = program?.source ?: fullSource ?: return
++    val position = refrainActive?.trackPosition(ref.currentPosition) ?: ref.currentPosition
++    val startCountIn = program != null && refrainCountInPending
++    if (refrainActive == null) fullSourceRepeatMode = ref.repeatMode
++    refrainActive = program
++    refrainCountInPending = false
++    val seek = when {
++      startCountIn -> 0L
++      program != null && position >= program.request.endMs -> program.programPosition(program.request.startMs)
++      program != null -> program.programPosition(position)
++      else -> position
++    }
++    previousPlaybackState = Player.STATE_IDLE
++    ref.setMediaSource(source, seek)
++    ref.repeatMode = if (program != null) Player.REPEAT_MODE_ONE else fullSourceRepeatMode
++    ref.setWakeMode(if (program != null) C.WAKE_MODE_LOCAL else C.WAKE_MODE_NONE)
++    ref.prepare()
++    if (startCountIn) ref.play()
++    sendStatusUpdate()
++  }
++
++  override fun seekTo(seconds: Double) {
++    val position = (seconds * 1000L).toLong()
++    ref.seekTo(refrainActive?.programPosition(position) ?: position)
++  }
++
+   fun setActiveForLockScreen(active: Boolean, metadata: Metadata? = null, options: AudioLockScreenOptions? = null) {
+     if (active) {
+       this.metadata = metadata
+@@ -156,6 +213,12 @@ class AudioPlayer(
+   }
+ 
+   override fun onPlayerError(error: PlaybackException) {
++    if (refrainActive != null) {
++      // The track itself still plays, so return to it without reporting an error.
++      refrainPrepared = null
++      updateRefrainSource()
++      return
++    }
+     sendStatusUpdate(
+       mapOf(
+         "error" to error.message
+@@ -200,14 +263,15 @@ class AudioPlayer(
+ 
+     return mapOf(
+       "id" to id,
+-      "currentTime" to currentTime,
++      "currentTime" to (refrainActive?.trackPosition(ref.currentPosition)?.div(1000.0) ?: currentTime),
+       "playbackState" to playbackStateToString(ref.playbackState),
+       "timeControlStatus" to if (playingStatus) "playing" else "paused",
+       "reasonForWaitingToPlay" to null,
+       "mute" to isMuted,
+-      "duration" to duration,
++      "duration" to (refrainActive?.request?.durationMs?.div(1000.0) ?: duration),
+       "playing" to playingStatus,
+       "loop" to isLooping,
++      "refrainBackgroundLoop" to (refrainActive != null),
+       "didJustFinish" to false,
+       "isLoaded" to if (ref.playbackState == Player.STATE_ENDED) true else isLoaded,
+       "playbackRate" to ref.playbackParameters.speed,
+diff --git a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/BaseAudioPlayer.kt b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/BaseAudioPlayer.kt
+index 149e907..686a67b 100644
+--- a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/BaseAudioPlayer.kt
++++ b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/BaseAudioPlayer.kt
+@@ -117,7 +117,7 @@ abstract class BaseAudioPlayer(
+         reason: Int
+       ) {
+         if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+-          sendStatusUpdate(mapOf("currentTime" to (newPosition.positionMs / 1000.0)))
++          sendStatusUpdate()
+         }
+       }
+ 
+diff --git a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/RefrainLoopProgram.kt b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/RefrainLoopProgram.kt
+new file mode 100644
+index 0000000..4813c95
+--- /dev/null
++++ b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/RefrainLoopProgram.kt
+@@ -0,0 +1,26 @@
++package expo.modules.audio
++
++import androidx.media3.common.util.UnstableApi
++import androidx.media3.exoplayer.source.MediaSource
++import expo.modules.kotlin.records.Field
++import expo.modules.kotlin.records.Record
++
++class RefrainLoopRequest(
++  @Field val uri: String?,
++  @Field val startMs: Long,
++  @Field val endMs: Long,
++  @Field val durationMs: Long,
++  @Field val beatUri: String?,
++  @Field val beats: Int
++) : Record
++
++@UnstableApi
++class RefrainLoopProgram(val request: RefrainLoopRequest, val source: MediaSource) {
++  private val leadMs = request.beats * 1000L
++
++  fun trackPosition(rawMs: Long): Long =
++    (request.startMs + (rawMs - leadMs).coerceAtLeast(0)).coerceAtMost(request.endMs)
++
++  fun programPosition(trackMs: Long): Long =
++    leadMs + trackMs.coerceIn(request.startMs, request.endMs - 1) - request.startMs
++}
+diff --git a/node_modules/expo-audio/ios/AudioModule.swift b/node_modules/expo-audio/ios/AudioModule.swift
+index 12d7de0..9a10ef0 100644
+--- a/node_modules/expo-audio/ios/AudioModule.swift
++++ b/node_modules/expo-audio/ios/AudioModule.swift
+@@ -98,6 +98,8 @@ public class AudioModule: Module {
+     OnAppEntersBackground {
+       if !shouldPlayInBackground {
+         pauseAllPlayers()
++      } else {
++        registry.allPlayers.values.forEach { $0.setRefrainBackgrounded(true) }
+       }
+       #if os(iOS)
+       if !allowsBackgroundRecording {
+@@ -107,6 +109,7 @@ public class AudioModule: Module {
+     }
+ 
+     OnAppEntersForeground {
++      registry.allPlayers.values.forEach { $0.setRefrainBackgrounded(false) }
+       if !shouldPlayInBackground {
+         resumeAllPlayers()
+       }
+@@ -119,6 +122,14 @@ public class AudioModule: Module {
+ 
+     // swiftlint:disable:next closure_body_length
+     Class(AudioPlayer.self) {
++      AsyncFunction("setRefrainBackgroundLoop") { (player: AudioPlayer, request: RefrainLoopRequest?) in
++        try await player.prepareRefrainLoop(request)
++      }
++
++      AsyncFunction("setRefrainCountInPending") { (player: AudioPlayer, pending: Bool) in
++        await MainActor.run { player.setRefrainCountInPending(pending) }
++      }
++
+       Constructor { (source: AudioSource?, updateInterval: Double, keepAudioSessionActive: Bool, preferredForwardBufferDuration: Double) -> AudioPlayer in
+         let avPlayer: AVPlayer
+         if let uri = source?.uri?.absoluteString, let cachedPlayer = self.registry.removePreloadedPlayer(forKey: uri) {
+@@ -242,7 +253,7 @@ public class AudioModule: Module {
+       }
+ 
+       Function("pause") { player in
+-        player.ref.pause()
++        player.pause()
+         if !player.keepAudioSessionActive {
+           deactivateSession()
+         }
+diff --git a/node_modules/expo-audio/ios/AudioPlayer.swift b/node_modules/expo-audio/ios/AudioPlayer.swift
+index 0742943..e3e64a8 100644
+--- a/node_modules/expo-audio/ios/AudioPlayer.swift
++++ b/node_modules/expo-audio/ios/AudioPlayer.swift
+@@ -20,7 +20,7 @@ public class AudioPlayer: SharedRef<AVPlayer>, Playable {
+   let interval: Double
+   var wasPlaying = false
+   var isPaused: Bool {
+-    ref.rate == 0.0
++    !(refrainTransition?.playing ?? (ref.timeControlStatus != .paused))
+   }
+   var samplingEnabled = false
+   var keepAudioSessionActive = false
+@@ -30,7 +30,7 @@ public class AudioPlayer: SharedRef<AVPlayer>, Playable {
+       guard isLooping != oldValue else {
+         return
+       }
+-      if isLooping {
++      if shouldRepeat {
+         ref.actionAtItemEnd = .advance
+         enqueueNextLoopItem()
+       } else {
+@@ -42,6 +42,14 @@ public class AudioPlayer: SharedRef<AVPlayer>, Playable {
+   }
+ 
+   private var source: AudioSource?
++  private var refrainPrepared: RefrainLoopProgram?
++  private var refrainActive: RefrainLoopProgram?
++  private var refrainPreparation = 0
++  private var refrainBackgrounded = false
++  private var refrainCountInPending = false
++  private var refrainTransition: (id: UUID, playing: Bool)?
++
++  private var shouldRepeat: Bool { isLooping || refrainActive != nil }
+ 
+   // MARK: Observers
+   private var timeToken: Any?
+@@ -55,13 +63,15 @@ public class AudioPlayer: SharedRef<AVPlayer>, Playable {
+   var onPlaybackComplete: (() -> Void)?
+ 
+   var duration: Double {
++    if let refrainActive { return refrainActive.fullDuration }
+     let seconds = ref.currentItem?.duration.seconds ?? 0.0
+     return seconds.isNaN ? 0.0 : seconds
+   }
+ 
+   var currentTime: Double {
+     let seconds = ref.currentItem?.currentTime().seconds ?? 0.0
+-    return seconds.isNaN ? 0.0 : seconds
++    let position = seconds.isFinite ? seconds : 0.0
++    return refrainActive?.trackTime(position) ?? position
+   }
+ 
+   var isLive: Bool {
+@@ -100,8 +110,12 @@ public class AudioPlayer: SharedRef<AVPlayer>, Playable {
+   }
+ 
+   func play(at rate: Float) {
+-    ref.actionAtItemEnd = isLooping ? .advance : .pause
+-    if isLooping {
++    if refrainTransition != nil {
++      refrainTransition?.playing = true
++      return
++    }
++    ref.actionAtItemEnd = shouldRepeat ? .advance : .pause
++    if shouldRepeat {
+       enqueueNextLoopItem()
+     }
+     addPlaybackEndNotification()
+@@ -141,8 +155,9 @@ public class AudioPlayer: SharedRef<AVPlayer>, Playable {
+       "reasonForWaitingToPlay": reasonForWaitingToPlayString(status: ref.reasonForWaitingToPlay),
+       "mute": ref.isMuted,
+       "duration": currentDuration,
+-      "playing": isPlaying,
++      "playing": refrainTransition?.playing ?? isPlaying,
+       "loop": isLooping,
++      "refrainBackgroundLoop": refrainActive != nil,
+       "didJustFinish": false,
+       "isLoaded": isLoaded,
+       "playbackRate": rate,
+@@ -177,7 +192,7 @@ public class AudioPlayer: SharedRef<AVPlayer>, Playable {
+   }
+ 
+   func seekTo(seconds: Double, toleranceMillisBefore: Double? = nil, toleranceMillisAfter: Double? = nil) async {
+-    let time = CMTime(seconds: seconds, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
++    let time = refrainSeekTime(seconds)
+     let toleranceBefore = toleranceMillisBefore.map {
+       CMTime(seconds: $0 / 1000.0, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+     } ?? CMTime.positiveInfinity
+@@ -197,6 +212,73 @@ public class AudioPlayer: SharedRef<AVPlayer>, Playable {
+     }
+   }
+ 
++  func refrainSeekTime(_ trackTime: Double) -> CMTime {
++    CMTime(
++      seconds: refrainActive?.programTime(trackTime) ?? trackTime,
++      preferredTimescale: CMTimeScale(NSEC_PER_SEC)
++    )
++  }
++
++  @MainActor
++  func prepareRefrainLoop(_ request: RefrainLoopRequest?) async throws {
++    refrainPreparation += 1
++    let preparation = refrainPreparation
++    let program: RefrainLoopProgram?
++    if let request {
++      program = try await RefrainLoopProgram.prepare(request)
++    } else {
++      program = nil
++    }
++    guard refrainPreparation == preparation else { return }
++    refrainPrepared = program
++    updateRefrainSource()
++  }
++
++  func setRefrainBackgrounded(_ backgrounded: Bool) {
++    refrainBackgrounded = backgrounded
++    updateRefrainSource()
++  }
++
++  func setRefrainCountInPending(_ pending: Bool) {
++    refrainCountInPending = pending
++  }
++
++  private func updateRefrainSource() {
++    let program = refrainBackgrounded ? refrainPrepared : nil
++    guard program !== refrainActive else { return }
++    let position = currentTime
++    let startCountIn = program != nil && refrainCountInPending
++    let playing = startCountIn || (refrainTransition?.playing ?? !isPaused)
++    let item = program.map { AVPlayerItem(asset: $0.asset) }
++      ?? AudioUtils.createAVPlayerItem(from: source)
++    guard let item else { return }
++    let identity = UUID()
++    refrainTransition = (identity, playing)
++    ref.pause()
++    refrainActive = program
++    refrainCountInPending = false
++    ref.actionAtItemEnd = shouldRepeat ? .advance : .pause
++    replacePlayerItem(with: item)
++    #if os(iOS)
++    if startCountIn {
++      try? AVAudioSession.sharedInstance().setActive(true)
++    }
++    #endif
++    let trackPosition = program.map { position >= $0.end ? $0.start : position } ?? position
++    let target = startCountIn ? CMTime.zero : refrainSeekTime(trackPosition)
++    ref.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
++      DispatchQueue.main.async {
++        guard let self, let transition = self.refrainTransition, transition.id == identity else { return }
++        self.refrainTransition = nil
++        if transition.playing {
++          self.play(at: self.effectiveRate)
++        }
++        self.updateStatus(with: [:])
++      }
++    }
++    updateStatus(with: [:])
++  }
++
+   private func setupPublisher() {
+     ref.publisher(for: \.currentItem?.status)
+       .sink { [weak self] status in
+@@ -207,7 +289,7 @@ public class AudioPlayer: SharedRef<AVPlayer>, Playable {
+           self.updateStatus(with: [
+             "isLoaded": true
+           ])
+-          if self.isLooping {
++          if self.shouldRepeat {
+             self.enqueueNextLoopItem()
+           }
+           if shouldInstallAudioTap || samplingEnabled {
+@@ -228,7 +310,7 @@ public class AudioPlayer: SharedRef<AVPlayer>, Playable {
+         guard let self else {
+           return
+         }
+-        if self.isLooping {
++        if self.shouldRepeat {
+           self.enqueueNextLoopItem()
+           self.addPlaybackEndNotification()
+         }
+@@ -459,7 +541,7 @@ public class AudioPlayer: SharedRef<AVPlayer>, Playable {
+         return
+       }
+ 
+-      if !self.isLooping {
++      if !self.shouldRepeat {
+         let currentTime = finishedItem.duration.seconds
+         self.updateStatus(with: [
+           "playing": false,
+@@ -479,13 +561,13 @@ public class AudioPlayer: SharedRef<AVPlayer>, Playable {
+     let updateInterval = interval / 1000
+     let interval = CMTime(seconds: updateInterval, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+ 
+-    timeToken = ref.addPeriodicTimeObserver(forInterval: interval, queue: nil) { [weak self] time in
++    timeToken = ref.addPeriodicTimeObserver(forInterval: interval, queue: nil) { [weak self] _ in
+       guard let self else {
+         return
+       }
+ 
+       self.updateStatus(with: [
+-        "currentTime": time.seconds
++        "currentTime": self.currentTime
+       ])
+     }
+   }
+@@ -496,14 +578,17 @@ public class AudioPlayer: SharedRef<AVPlayer>, Playable {
+   }
+ 
+   func pause() {
++    refrainTransition?.playing = false
+     ref.pause()
+   }
+ 
+   func resumePlayback() {
+-    ref.play()
++    play(at: effectiveRate)
+   }
+ 
+   public override func sharedObjectWillRelease() {
++    refrainTransition = nil
++    refrainPreparation += 1
+     ref.currentItem?.cancelPendingSeeks()
+     owningRegistry?.remove(self)
+ 
+diff --git a/node_modules/expo-audio/ios/MediaController.swift b/node_modules/expo-audio/ios/MediaController.swift
+index e977f57..70bd8a8 100644
+--- a/node_modules/expo-audio/ios/MediaController.swift
++++ b/node_modules/expo-audio/ios/MediaController.swift
+@@ -246,7 +246,7 @@ class MediaController {
+         return .commandFailed
+       }
+ 
+-      player.ref.pause()
++      player.pause()
+       return .success
+     }
+ 
+@@ -255,8 +255,8 @@ class MediaController {
+         return .commandFailed
+       }
+ 
+-      if player.isPlaying {
+-        player.ref.pause()
++      if !player.isPaused {
++        player.pause()
+       } else {
+         player.play(at: Float(player.currentRate > 0 ? player.currentRate : 1.0))
+       }
+@@ -269,7 +269,7 @@ class MediaController {
+         return .commandFailed
+       }
+ 
+-      let seekTime = CMTime(seconds: event.positionTime, preferredTimescale: 1)
++      let seekTime = player.refrainSeekTime(event.positionTime)
+       player.ref.seek(to: seekTime)
+ 
+       return .success
+@@ -282,8 +282,7 @@ class MediaController {
+         return .commandFailed
+       }
+ 
+-      let currentTime = player.ref.currentTime()
+-      let seekTime = currentTime + CMTime(seconds: event.interval, preferredTimescale: 1)
++      let seekTime = player.refrainSeekTime(player.currentTime + event.interval)
+       player.ref.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero)
+ 
+       return .success
+@@ -296,8 +295,7 @@ class MediaController {
+         return .commandFailed
+       }
+ 
+-      let currentTime = player.ref.currentTime()
+-      let seekTime = currentTime - CMTime(seconds: event.interval, preferredTimescale: 1)
++      let seekTime = player.refrainSeekTime(player.currentTime - event.interval)
+       player.ref.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero)
+ 
+       return .success
+diff --git a/node_modules/expo-audio/ios/RefrainLoopProgram.swift b/node_modules/expo-audio/ios/RefrainLoopProgram.swift
+new file mode 100644
+index 0000000..9befa56
+--- /dev/null
++++ b/node_modules/expo-audio/ios/RefrainLoopProgram.swift
+@@ -0,0 +1,84 @@
++import AVFoundation
++import ExpoModulesCore
++
++struct RefrainLoopRequest: Record {
++  @Field var uri: URL?
++  @Field var startMs: Double = 0
++  @Field var endMs: Double = 0
++  @Field var durationMs: Double = 0
++  @Field var beatUri: URL?
++  @Field var beats: Int = 0
++}
++
++// A queue item contains audio through the entire cycle, including silent
++// count-ins. AVQueuePlayer can advance and repeat it while JS is suspended.
++final class RefrainLoopProgram {
++  let asset: AVComposition
++  let start: Double
++  let end: Double
++  let fullDuration: Double
++  let beats: Double
++
++  private init(asset: AVComposition, request: RefrainLoopRequest) {
++    self.asset = asset
++    start = request.startMs / 1000
++    end = request.endMs / 1000
++    fullDuration = request.durationMs / 1000
++    beats = Double(request.beats)
++  }
++
++  @MainActor
++  static func prepare(_ request: RefrainLoopRequest) async throws -> RefrainLoopProgram {
++    guard let uri = request.uri, uri.isFileURL,
++      request.startMs >= 0, request.endMs > request.startMs,
++      request.endMs <= request.durationMs, (0...16).contains(request.beats) else {
++      throw CocoaError(.fileReadCorruptFile)
++    }
++    let source = AVURLAsset(url: uri)
++    guard let audio = try await source.loadTracks(withMediaType: .audio).first else {
++      throw CocoaError(.fileReadCorruptFile)
++    }
++    let duration = try await source.load(.duration)
++    let composition = AVMutableComposition()
++    let range = CMTimeRange(
++      start: time(request.startMs / 1000),
++      end: CMTimeMinimum(duration, time(request.endMs / 1000))
++    )
++    guard let music = composition.addMutableTrack(
++      withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid
++    ) else { throw CocoaError(.fileReadCorruptFile) }
++    try music.insertTimeRange(range, of: audio, at: time(Double(request.beats)))
++
++    if request.beats > 0 {
++      guard let beatUri = request.beatUri, beatUri.isFileURL else {
++        throw CocoaError(.fileReadNoSuchFile)
++      }
++      let beat = AVURLAsset(url: beatUri)
++      guard let sound = try await beat.loadTracks(withMediaType: .audio).first,
++        let leadIn = composition.addMutableTrack(
++          withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid
++        ) else { throw CocoaError(.fileReadCorruptFile) }
++      for i in 0..<request.beats {
++        try leadIn.insertTimeRange(
++          CMTimeRange(start: .zero, duration: time(1)),
++          of: sound,
++          at: time(Double(i))
++        )
++      }
++    }
++    return RefrainLoopProgram(asset: composition, request: request)
++  }
++
++  func trackTime(_ time: Double) -> Double {
++    min(end, start + max(0, time - beats))
++  }
++
++  func programTime(_ trackTime: Double) -> Double {
++    let bounded = min(max(start, trackTime), max(start, end - 0.001))
++    return beats + bounded - start
++  }
++
++  private static func time(_ seconds: Double) -> CMTime {
++    CMTime(seconds: seconds, preferredTimescale: 1_000_000)
++  }
++}
