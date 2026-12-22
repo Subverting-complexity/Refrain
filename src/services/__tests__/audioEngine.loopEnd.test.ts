@@ -220,10 +220,14 @@ describe('audioEngine: looping around the end of the track', () => {
     });
     mockSeekTo.mockClear();
 
+    tick({ isLoaded: false, duration: 0, refrainBackgroundLoop: true });
+    expect(engine.getState().durationMs).toBe(60_000);
     tick({ playing: true, currentTime: 45, refrainBackgroundLoop: true });
     tick({ playing: true, currentTime: 30, refrainBackgroundLoop: true });
     expect(mockSeekTo).not.toHaveBeenCalled();
 
+    tick({ isLoaded: false, duration: 0 });
+    expect(engine.getState().durationMs).toBe(60_000);
     tick({ playing: true, currentTime: 45 });
     await settleSeeks();
     expect(mockSeekTo).toHaveBeenCalledTimes(1);

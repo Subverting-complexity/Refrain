@@ -56,6 +56,7 @@ let onLoopRestart: (() => void) | null = null;
 let loopCountIn: CountdownConfig | null = null;
 let backgroundLoop: ReturnType<typeof createBackgroundLoop> = null;
 let nativeBackgroundOwnsLoop = false;
+let restoringForegroundSource = false;
 let playRequest = 0;
 
 // App-level playback volume (0..1). Applied to every loaded track and
@@ -536,6 +537,7 @@ function onPlaybackStatusUpdate(status: AudioStatus): void {
       .refrainBackgroundLoop === true;
   if (nativeOwnsLoop !== nativeBackgroundOwnsLoop) {
     nativeBackgroundOwnsLoop = nativeOwnsLoop;
+    restoringForegroundSource = !nativeOwnsLoop;
     lastReportedPositionMs = null;
     pendingSeek = null;
     supersedeLoopRewind();
@@ -559,6 +561,12 @@ function onPlaybackStatusUpdate(status: AudioStatus): void {
     notify(currentState);
     return;
   }
+
+  // Both native source swaps can emit an unloaded snapshot. Keep the
+  // original track duration through that gap so the screen doesn't tear
+  // down the count-in settings as the app locks or unlocks.
+  if (!status.isLoaded && (nativeOwnsLoop || restoringForegroundSource)) return;
+  restoringForegroundSource = false;
 
   const newState = parseStatus(status);
   if (nativeOwnsLoop) {
@@ -1256,6 +1264,7 @@ async function unloadTrackImpl(): Promise<void> {
   backgroundLoop?.dispose();
   backgroundLoop = null;
   nativeBackgroundOwnsLoop = false;
+  restoringForegroundSource = false;
   if (webGainActive) {
     webAudioGain.detach();
     webGainActive = false;
