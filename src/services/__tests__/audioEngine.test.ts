@@ -149,7 +149,7 @@ describe('audioEngine', () => {
       );
       expect(mockCreateAudioPlayer).toHaveBeenCalledWith(
         { uri: 'file:///test.mp3' },
-        expect.objectContaining({ updateInterval: 100 }),
+        expect.objectContaining({ updateInterval: 50 }),
       );
     });
 
@@ -274,7 +274,7 @@ describe('audioEngine', () => {
         makeLoadedStatus({ duration: 60, currentTime: 60, playing: true }),
       );
 
-      expect(mockSeekTo).toHaveBeenCalledWith(5);
+      expect(mockSeekTo).toHaveBeenCalledWith(5, 0, 0);
     });
 
     // The harder case: A is past the end too, so there is no usable region at
@@ -303,7 +303,7 @@ describe('audioEngine', () => {
       );
 
       // Rewinds to the start of the track, not to an unreachable marker.
-      expect(mockSeekTo).toHaveBeenCalledWith(0);
+      expect(mockSeekTo).toHaveBeenCalledWith(0, 0, 0);
       // And never publishes a position beyond the track.
       for (const [state] of listener.mock.calls) {
         expect(state.positionMs).toBeLessThanOrEqual(60_000);
@@ -2178,7 +2178,7 @@ describe('audioEngine', () => {
       statusCallback?.(makeLoadedStatus({ playing: true, currentTime: 15 }));
 
       // markerA 5000ms -> 5s.
-      expect(mockSeekTo).toHaveBeenCalledWith(5);
+      expect(mockSeekTo).toHaveBeenCalledWith(5, 0, 0);
     });
 
     it('seeks to markerA when position overshoots markerB', async () => {
@@ -2192,7 +2192,7 @@ describe('audioEngine', () => {
 
       statusCallback?.(makeLoadedStatus({ playing: true, currentTime: 15.05 }));
 
-      expect(mockSeekTo).toHaveBeenCalledWith(5);
+      expect(mockSeekTo).toHaveBeenCalledWith(5, 0, 0);
     });
 
     it('does not loop back when not playing', async () => {
@@ -2247,7 +2247,7 @@ describe('audioEngine', () => {
       // keeps playing — looping needs no A/B markers. The restart waits for
       // the rewind: play against a player still sitting at the end of the
       // track is ignored, which is what used to kill the loop at the wrap.
-      expect(mockSeekTo).toHaveBeenCalledWith(0);
+      expect(mockSeekTo).toHaveBeenCalledWith(0, 0, 0);
       expect(mockPlay).not.toHaveBeenCalled();
       await flushRewind();
       expect(mockPlay).toHaveBeenCalled();
@@ -2273,7 +2273,7 @@ describe('audioEngine', () => {
         }),
       );
 
-      expect(mockSeekTo).toHaveBeenCalledWith(5);
+      expect(mockSeekTo).toHaveBeenCalledWith(5, 0, 0);
       await flushRewind();
       expect(mockPlay).toHaveBeenCalled();
     });
@@ -2335,8 +2335,10 @@ describe('audioEngine', () => {
 
       // Rewinds to the start, pauses there, and hands off to the count-in —
       // same contract as an A/B loop restart.
-      expect(mockSeekTo).toHaveBeenCalledWith(0);
+      expect(mockSeekTo).toHaveBeenCalledWith(0, 0, 0);
       expect(mockPlay).not.toHaveBeenCalled();
+      expect(handler).not.toHaveBeenCalled();
+      await flushRewind();
       expect(handler).toHaveBeenCalledTimes(1);
       expect(listener).toHaveBeenCalledWith(
         expect.objectContaining({ status: 'paused', positionMs: 0 }),
@@ -2392,7 +2394,7 @@ describe('audioEngine', () => {
 
       statusCallback?.(makeLoadedStatus({ playing: true, currentTime: 15 }));
 
-      expect(mockSeekTo).toHaveBeenCalledWith(5);
+      expect(mockSeekTo).toHaveBeenCalledWith(5, 0, 0);
     });
 
     it('publishes markerA as the position on loop rewind so the cursor jumps back', async () => {
@@ -2439,7 +2441,7 @@ describe('audioEngine', () => {
         }),
       );
 
-      expect(mockSeekTo).toHaveBeenCalledWith(5);
+      expect(mockSeekTo).toHaveBeenCalledWith(5, 0, 0);
       await flushRewind();
       expect(mockPlay).toHaveBeenCalled();
     });
@@ -2535,9 +2537,11 @@ describe('audioEngine', () => {
       statusCallback?.(makeLoadedStatus({ playing: true, currentTime: 15 }));
 
       // Rewinds to A, pauses there, and hands off — does not auto-resume.
-      expect(mockSeekTo).toHaveBeenCalledWith(5);
+      expect(mockSeekTo).toHaveBeenCalledWith(5, 0, 0);
       expect(mockPause).toHaveBeenCalled();
       expect(mockPlay).not.toHaveBeenCalled();
+      expect(handler).not.toHaveBeenCalled();
+      await flushRewind();
       expect(handler).toHaveBeenCalledTimes(1);
       expect(listener).toHaveBeenCalledWith(
         expect.objectContaining({ status: 'paused', positionMs: 5000 }),
@@ -2565,7 +2569,7 @@ describe('audioEngine', () => {
       statusCallback?.(makeLoadedStatus({ playing: true, currentTime: 15 }));
 
       expect(handler).not.toHaveBeenCalled();
-      expect(mockSeekTo).toHaveBeenCalledWith(5);
+      expect(mockSeekTo).toHaveBeenCalledWith(5, 0, 0);
       expect(mockPause).not.toHaveBeenCalled();
     });
 
@@ -2596,7 +2600,7 @@ describe('audioEngine', () => {
 
       // The stale handler must not fire; the loop rewinds seamlessly instead.
       expect(handler).not.toHaveBeenCalled();
-      expect(mockSeekTo).toHaveBeenCalledWith(5);
+      expect(mockSeekTo).toHaveBeenCalledWith(5, 0, 0);
       expect(mockPause).not.toHaveBeenCalled();
     });
   });
@@ -2668,7 +2672,7 @@ describe('audioEngine', () => {
       // Reaching the window end rewinds to the window start.
       statusCallback?.(makeLoadedStatus({ playing: true, currentTime: 32 }));
 
-      expect(mockSeekTo).toHaveBeenCalledWith(28);
+      expect(mockSeekTo).toHaveBeenCalledWith(28, 0, 0);
       expect(listener).toHaveBeenCalledWith(
         expect.objectContaining({ status: 'playing', positionMs: 28000 }),
       );
@@ -2691,7 +2695,7 @@ describe('audioEngine', () => {
       statusCallback?.(makeLoadedStatus({ playing: true, currentTime: 32 }));
 
       // Monitor rewinds rather than one-shot stopping at the window end.
-      expect(mockSeekTo).toHaveBeenCalledWith(28);
+      expect(mockSeekTo).toHaveBeenCalledWith(28, 0, 0);
       expect(mockPause).not.toHaveBeenCalled();
     });
 
@@ -2714,7 +2718,7 @@ describe('audioEngine', () => {
 
       expect(handler).not.toHaveBeenCalled();
       expect(mockPause).not.toHaveBeenCalled();
-      expect(mockSeekTo).toHaveBeenCalledWith(28);
+      expect(mockSeekTo).toHaveBeenCalledWith(28, 0, 0);
     });
 
     it('follows the marker by re-seeking when the playhead leaves the window', async () => {
@@ -2814,7 +2818,7 @@ describe('audioEngine', () => {
       // past the new window end rewinds to the new window start.
       statusCallback?.(makeLoadedStatus({ playing: true, currentTime: 42 }));
 
-      expect(mockSeekTo).toHaveBeenCalledWith(38);
+      expect(mockSeekTo).toHaveBeenCalledWith(38, 0, 0);
       nowSpy.mockRestore();
     });
 
